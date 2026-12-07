@@ -146,6 +146,15 @@ jobs:
           if (-not $cfg) { throw "no OpenRTMConfig.cmake" }
           Write-Host "OpenRTMConfig.cmake: $($cfg.FullName)"
           "OPENRTM_CMAKE_DIR=$($cfg.DirectoryName)" | Out-File -Append $env:GITHUB_ENV
+          # OpenRTMConfig.cmake reads the variables the installer set for the
+          # machine (RTM_ROOT, OMNI_ROOT, ...), which this job does not see yet.
+          $m = [Environment]::GetEnvironmentVariables("Machine")
+          foreach ($k in $m.Keys) {
+            if ($k -match '^(RTM|OMNI|OPENRTM)') {
+              Write-Host "$k=$($m[$k])"
+              "$k=$($m[$k])" | Out-File -Append $env:GITHUB_ENV
+            }
+          }
 
       - name: Build librtmc
         shell: pwsh
