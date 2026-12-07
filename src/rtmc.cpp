@@ -8,11 +8,15 @@
 
 #define RTMC_BUILDING 1
 #include "rtmc/rtmc.h"
+#include "typecode_default.h"
 
 #include <coil/stringutil.h>
 #include <rtm/ByteDataStreamBase.h>
 #include <rtm/CdrBufferBase.h>
+#include <rtm/CORBA_CdrMemoryStream.h>
 #include <rtm/ConfigurationListener.h>
+#include <rtm/CorbaConsumer.h>
+#include <rtm/CorbaPort.h>
 #include <rtm/DataFlowComponentBase.h>
 #include <rtm/Factory.h>
 #include <rtm/InPortBase.h>
@@ -28,6 +32,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
@@ -320,6 +325,485 @@ class CdrOutPort : public RTC::OutPortBase {
   }
 };
 
+
+// ---------------------------------------------------------------------
+// Service ports
+//
+// A provided interface is a DSI servant and a required one is called
+// through DII, both driven by an interface description whose types are
+// CORBA::Any prototypes made from the language side's TypeCode CDR
+// (docs/openrtm-ruby-dotnet.md in rustorb). Values cross as any CDR,
+// read and written with OpenRTM's CORBA_CdrMemoryStream, so nothing here
+// depends on the ORB.
+// ---------------------------------------------------------------------
+
+bool host_little_endian() {
+  const uint16_t one = 1;
+  unsigned char first;
+  std::memcpy(&first, &one, 1);
+  return first == 1;
+}
+
+bool any_from_cdr(const uint8_t* data, std::size_t len, bool little,
+                  CORBA::Any& out) {
+  RTC::CORBA_CdrMemoryStream s;
+  s.setEndian(little);
+  s.writeCdrData(data, static_cast<unsigned long>(len));
+  return s.deserializeCDR(out);
+}
+
+bool any_to_cdr(const CORBA::Any& a, bool little, std::vector<uint8_t>& out) {
+  RTC::CORBA_CdrMemoryStream s;
+  s.setEndian(little);
+  if (!s.serializeCDR(a)) { return false; }
+  out.resize(s.getCdrDataLength());
+  if (!out.empty()) {
+    s.readCdrData(out.data(), static_cast<unsigned long>(out.size()));
+  }
+  return true;
+}
+
+// A CORBA::Any of the type of a TypeCode in CDR (its value a default one).
+rtmc_status typed_any(const rtmc_bytes& tc, bool little, const std::string& what,
+                      CORBA::Any& out, rtmc::tc::Info& info) {
+  if (tc.data == nullptr || tc.len == 0) {
+    return fail(RTMC_BAD_PARAMETER, what + ": no TypeCode");
+  }
+  std::vector<uint8_t> buf(tc.data, tc.data + tc.len);
+  std::string error;
+  if (!rtmc::tc::append_default_value(tc.data, tc.len, little, buf, info,
+                                      error)) {
+    return fail(RTMC_BAD_PARAMETER, what + ": " + error);
+  }
+  if (!any_from_cdr(buf.data(), buf.size(), little, out)) {
+    return fail(RTMC_BAD_PARAMETER,
+                what + ": the ORB cannot read a value of this TypeCode");
+  }
+  return RTMC_OK;
+}
+
+struct OpParam {
+  std::string name;
+  CORBA::Flags flags;
+  CORBA::Any proto;  // the type; its value is a default one
+};
+
+struct Operation {
+  std::string name;
+  bool oneway{false};
+  bool is_void{true};
+  bool has_objref{false};  // not supported yet
+  CORBA::Any result;       // the type (tk_void too)
+  std::vector<OpParam> params;
+  std::vector<CORBA::Any> exceptions;
+};
+
+class Interface {
+ public:
+  void ref() { m_refs.fetch_add(1, std::memory_order_relaxed); }
+  void unref() {
+    if (m_refs.fetch_sub(1, std::memory_order_acq_rel) == 1) { delete this; }
+  }
+
+  bool isA(const char* id) const {
+    if (id == nullptr) { return false; }
+    if (repo_id == id || std::strcmp(id, "IDL:omg.org/CORBA/Object:1.0") == 0) {
+      return true;
+    }
+    return std::find(bases.begin(), bases.end(), id) != bases.end();
+  }
+
+  const Operation* find(const char* name, uint32_t* index) const {
+    auto it = by_name.find(name);
+    if (it == by_name.end()) { return nullptr; }
+    if (index != nullptr) { *index = it->second; }
+    return &ops[it->second];
+  }
+
+  std::string repo_id;
+  std::vector<std::string> bases;
+  std::vector<Operation> ops;
+  std::map<std::string, uint32_t> by_name;
+
+ private:
+  std::atomic<int> m_refs{1};
+};
+
+Interface* iface_of(rtmc_interface* i) { return reinterpret_cast<Interface*>(i); }
+
+// Throws the standard system exception of that name or repository id.
+[[noreturn]] void throw_system(std::string name, CORBA::ULong minor,
+                               CORBA::CompletionStatus completed) {
+  const std::string prefix = "IDL:omg.org/CORBA/";
+  if (name.compare(0, prefix.size(), prefix) == 0) {
+    name = name.substr(prefix.size());
+    name = name.substr(0, name.find(':'));
+  }
+#define RTMC_SYSTEM_EXCEPTION(N) \
+  if (name == #N) { throw CORBA::N(minor, completed); }
+  RTMC_SYSTEM_EXCEPTION(UNKNOWN)
+  RTMC_SYSTEM_EXCEPTION(BAD_PARAM)
+  RTMC_SYSTEM_EXCEPTION(NO_MEMORY)
+  RTMC_SYSTEM_EXCEPTION(IMP_LIMIT)
+  RTMC_SYSTEM_EXCEPTION(COMM_FAILURE)
+  RTMC_SYSTEM_EXCEPTION(INV_OBJREF)
+  RTMC_SYSTEM_EXCEPTION(NO_PERMISSION)
+  RTMC_SYSTEM_EXCEPTION(INTERNAL)
+  RTMC_SYSTEM_EXCEPTION(MARSHAL)
+  RTMC_SYSTEM_EXCEPTION(INITIALIZE)
+  RTMC_SYSTEM_EXCEPTION(NO_IMPLEMENT)
+  RTMC_SYSTEM_EXCEPTION(BAD_TYPECODE)
+  RTMC_SYSTEM_EXCEPTION(BAD_OPERATION)
+  RTMC_SYSTEM_EXCEPTION(NO_RESOURCES)
+  RTMC_SYSTEM_EXCEPTION(NO_RESPONSE)
+  RTMC_SYSTEM_EXCEPTION(PERSIST_STORE)
+  RTMC_SYSTEM_EXCEPTION(BAD_INV_ORDER)
+  RTMC_SYSTEM_EXCEPTION(TRANSIENT)
+  RTMC_SYSTEM_EXCEPTION(FREE_MEM)
+  RTMC_SYSTEM_EXCEPTION(INV_IDENT)
+  RTMC_SYSTEM_EXCEPTION(INV_FLAG)
+  RTMC_SYSTEM_EXCEPTION(INTF_REPOS)
+  RTMC_SYSTEM_EXCEPTION(BAD_CONTEXT)
+  RTMC_SYSTEM_EXCEPTION(OBJ_ADAPTER)
+  RTMC_SYSTEM_EXCEPTION(DATA_CONVERSION)
+  RTMC_SYSTEM_EXCEPTION(OBJECT_NOT_EXIST)
+  RTMC_SYSTEM_EXCEPTION(TRANSACTION_REQUIRED)
+  RTMC_SYSTEM_EXCEPTION(TRANSACTION_ROLLEDBACK)
+  RTMC_SYSTEM_EXCEPTION(INVALID_TRANSACTION)
+  RTMC_SYSTEM_EXCEPTION(INV_POLICY)
+  RTMC_SYSTEM_EXCEPTION(CODESET_INCOMPATIBLE)
+  RTMC_SYSTEM_EXCEPTION(REBIND)
+  RTMC_SYSTEM_EXCEPTION(TIMEOUT)
+  RTMC_SYSTEM_EXCEPTION(TRANSACTION_UNAVAILABLE)
+  RTMC_SYSTEM_EXCEPTION(TRANSACTION_MODE)
+  RTMC_SYSTEM_EXCEPTION(BAD_QOS)
+#undef RTMC_SYSTEM_EXCEPTION
+  throw CORBA::UNKNOWN(minor, completed);
+}
+
+CORBA::CompletionStatus to_completion(int32_t c) {
+  switch (c) {
+    case RTMC_COMPLETED_YES: return CORBA::COMPLETED_YES;
+    case RTMC_COMPLETED_NO: return CORBA::COMPLETED_NO;
+    default: return CORBA::COMPLETED_MAYBE;
+  }
+}
+
+int32_t from_completion(CORBA::CompletionStatus c) {
+  switch (c) {
+    case CORBA::COMPLETED_YES: return RTMC_COMPLETED_YES;
+    case CORBA::COMPLETED_NO: return RTMC_COMPLETED_NO;
+    default: return RTMC_COMPLETED_MAYBE;
+  }
+}
+
+}  // namespace
+
+// What a provider's dispatch callback replies.
+struct rtmc_reply {
+  explicit rtmc_reply(const Operation& o)
+      : op(o), has_out(o.params.size(), false), outs(o.params.size()) {}
+  const Operation& op;
+  bool has_result{false};
+  CORBA::Any result;
+  std::vector<bool> has_out;
+  std::vector<CORBA::Any> outs;
+  bool user_exception{false};
+  CORBA::Any exception;
+  bool system_exception{false};
+  std::string system_name;
+  CORBA::ULong minor{0};
+  int32_t completed{RTMC_COMPLETED_MAYBE};
+};
+
+// The outcome of a consumer's call.
+struct rtmc_call {
+  int32_t outcome{RTMC_CALL_OK};
+  bool has_result{false};
+  std::vector<uint8_t> result;
+  std::vector<bool> has_out;
+  std::vector<std::vector<uint8_t>> outs;
+  std::vector<uint8_t> exception;
+  std::string system_id;
+  uint32_t minor{0};
+  int32_t completed{RTMC_COMPLETED_MAYBE};
+
+  void setSystem(const CORBA::SystemException& e) {
+    outcome = RTMC_CALL_SYSTEM_EXCEPTION;
+    system_id = e._rep_id();
+    minor = e.minor();
+    completed = from_completion(e.completed());
+  }
+};
+
+namespace {
+
+// A provided interface: answers every operation of the description by
+// calling the language side.
+class BridgeServant : public virtual PortableServer::DynamicImplementation,
+                      public virtual PortableServer::RefCountServantBase {
+ public:
+  BridgeServant(Interface* iface, rtmc_dispatch_fn dispatch,
+                void (*release)(void*), void* user)
+      : m_iface(iface), m_dispatch(dispatch), m_release(release),
+        m_user(user) {
+    m_iface->ref();
+  }
+
+  ~BridgeServant() override {
+    if (m_release != nullptr) { m_release(m_user); }
+    m_iface->unref();
+  }
+
+  char* _primary_interface(const PortableServer::ObjectId& /*oid*/,
+                           PortableServer::POA_ptr /*poa*/) override {
+    return CORBA::string_dup(m_iface->repo_id.c_str());
+  }
+
+  CORBA::Boolean _is_a(const char* id) override { return m_iface->isA(id); }
+
+  void invoke(CORBA::ServerRequest_ptr request) override {
+    const char* name = request->operation();
+    uint32_t index = 0;
+    const Operation* op = m_iface->find(name, &index);
+    if (op == nullptr) {
+      if (std::strcmp(name, "_is_a") == 0) { return isA(request); }
+      if (std::strcmp(name, "_non_existent") == 0 ||
+          std::strcmp(name, "_not_existent") == 0) {
+        return nonExistent(request);
+      }
+      throw CORBA::BAD_OPERATION(0, CORBA::COMPLETED_NO);
+    }
+    if (op->has_objref) { throw CORBA::NO_IMPLEMENT(0, CORBA::COMPLETED_NO); }
+
+    CORBA::ORB_ptr orb = RTC::Manager::instance().theORB();
+    CORBA::NVList_ptr list = CORBA::NVList::_nil();
+    orb->create_list(static_cast<CORBA::Long>(op->params.size()), list);
+    for (const auto& p : op->params) {
+      list->add_value(p.name.c_str(), p.proto, p.flags);
+    }
+    // The request takes the list, which stays valid until the reply.
+    CORBA::NVList_ptr params = list;
+    request->arguments(list);
+
+    const bool little = host_little_endian();
+    const std::size_t n = op->params.size();
+    std::vector<std::vector<uint8_t>> bufs(n);
+    std::vector<rtmc_bytes> args(n, rtmc_bytes{nullptr, 0});
+    for (std::size_t i = 0; i < n; ++i) {
+      if (op->params[i].flags == CORBA::ARG_OUT) { continue; }
+      CORBA::NamedValue_ptr nv = params->item(static_cast<CORBA::ULong>(i));
+      if (!any_to_cdr(*nv->value(), little, bufs[i])) {
+        throw CORBA::MARSHAL(0, CORBA::COMPLETED_NO);
+      }
+      args[i] = rtmc_bytes{bufs[i].data(), bufs[i].size()};
+    }
+
+    rtmc_reply reply(*op);
+    int32_t rc = m_dispatch(m_user, index, args.data(),
+                            static_cast<uint32_t>(n), little ? 1 : 0, &reply);
+    if (op->oneway) { return; }
+    if (reply.system_exception) {
+      throw_system(reply.system_name, reply.minor,
+                   to_completion(reply.completed));
+    }
+    if (reply.user_exception) {
+      request->set_exception(reply.exception);
+      return;
+    }
+    if (rc != 0) { throw CORBA::UNKNOWN(0, CORBA::COMPLETED_MAYBE); }
+    // A reply without a value it must have is the servant's mistake.
+    if (!op->is_void && !reply.has_result) {
+      throw CORBA::BAD_PARAM(0, CORBA::COMPLETED_YES);
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+      if (op->params[i].flags == CORBA::ARG_IN) { continue; }
+      if (!reply.has_out[i]) { throw CORBA::BAD_PARAM(0, CORBA::COMPLETED_YES); }
+      *params->item(static_cast<CORBA::ULong>(i))->value() = reply.outs[i];
+    }
+    if (!op->is_void) { request->set_result(reply.result); }
+  }
+
+ private:
+  // Object's _is_a, when the ORB leaves it to the servant.
+  void isA(CORBA::ServerRequest_ptr request) {
+    CORBA::ORB_ptr orb = RTC::Manager::instance().theORB();
+    CORBA::NVList_ptr list = CORBA::NVList::_nil();
+    orb->create_list(1, list);
+    CORBA::Any proto;
+    proto <<= "";
+    list->add_value("logical_type_id", proto, CORBA::ARG_IN);
+    CORBA::NVList_ptr params = list;
+    request->arguments(list);
+    const char* id = nullptr;
+    CORBA::Boolean yes = false;
+    if (*params->item(0)->value() >>= id) { yes = m_iface->isA(id); }
+    CORBA::Any result;
+    result <<= CORBA::Any::from_boolean(yes);
+    request->set_result(result);
+  }
+
+  void nonExistent(CORBA::ServerRequest_ptr request) {
+    CORBA::ORB_ptr orb = RTC::Manager::instance().theORB();
+    CORBA::NVList_ptr list = CORBA::NVList::_nil();
+    orb->create_list(0, list);
+    request->arguments(list);
+    CORBA::Any result;
+    result <<= CORBA::Any::from_boolean(false);
+    request->set_result(result);
+  }
+
+  Interface* m_iface;
+  rtmc_dispatch_fn m_dispatch;
+  void (*m_release)(void*);
+  void* m_user;
+};
+
+// A required interface: holds the provider's object that a connector
+// gives it and calls it through DII.
+class BridgeConsumer : public RTC::CorbaConsumerBase {
+ public:
+  explicit BridgeConsumer(Interface* iface) : m_iface(iface) { m_iface->ref(); }
+  ~BridgeConsumer() override {
+    releaseObject();
+    m_iface->unref();
+  }
+
+  // Set and released by the CorbaPort on an ORB thread while the language
+  // side may be calling: guarded.
+  bool setObject(CORBA::Object_ptr obj) override {
+    if (CORBA::is_nil(obj)) { return false; }
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_objref = CORBA::Object::_duplicate(obj);
+    return true;
+  }
+  CORBA::Object_ptr getObject() override {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_objref.in();
+  }
+  void releaseObject() override {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_objref = CORBA::Object::_nil();
+  }
+
+  CORBA::Object_ptr object() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return CORBA::Object::_duplicate(m_objref.in());
+  }
+
+  rtmc_status invoke(uint32_t index, const rtmc_bytes* args, uint32_t count,
+                     bool little, rtmc_call** out) {
+    if (index >= m_iface->ops.size()) {
+      return fail(RTMC_BAD_PARAMETER,
+                  "no operation " + std::to_string(index) + " in " +
+                      m_iface->repo_id);
+    }
+    const Operation& op = m_iface->ops[index];
+    if (op.has_objref) {
+      return fail(RTMC_BAD_PARAMETER,
+                  "operation " + op.name +
+                      " has object references (not supported yet)");
+    }
+    if (count != op.params.size() || (count != 0 && args == nullptr)) {
+      return fail(RTMC_BAD_PARAMETER,
+                  "operation " + op.name + " takes " +
+                      std::to_string(op.params.size()) + " arguments, not " +
+                      std::to_string(count));
+    }
+    CORBA::Object_var obj = object();
+    if (CORBA::is_nil(obj)) {
+      return fail(RTMC_BAD_STATE, "the consumer is not connected");
+    }
+
+    CORBA::Request_var req = obj->_request(op.name.c_str());
+    CORBA::NVList_ptr list = req->arguments();
+    for (std::size_t i = 0; i < op.params.size(); ++i) {
+      const OpParam& p = op.params[i];
+      if (p.flags == CORBA::ARG_OUT) {
+        list->add_value(p.name.c_str(), p.proto, p.flags);
+        continue;
+      }
+      CORBA::Any value;
+      if (args[i].data == nullptr ||
+          !any_from_cdr(args[i].data, args[i].len, little, value)) {
+        return fail(RTMC_BAD_PARAMETER, "argument " + std::to_string(i) +
+                                            " (" + p.name + ") of " + op.name +
+                                            " is not an any in CDR");
+      }
+      list->add_value(p.name.c_str(), value, p.flags);
+    }
+    CORBA::TypeCode_var result_type = op.result.type();
+    req->set_return_type(result_type.in());
+    for (const auto& e : op.exceptions) {
+      CORBA::TypeCode_var tc = e.type();
+      req->exceptions()->add(tc.in());
+    }
+
+    auto call = std::make_unique<rtmc_call>();
+    bool raised = false;
+    // ORBs report a DII call's exception in env() or throw it: both.
+    try {
+      if (op.oneway) {
+        req->send_oneway();
+      } else {
+        req->invoke();
+      }
+    } catch (const CORBA::SystemException& e) {
+      call->setSystem(e);
+      raised = true;
+    } catch (CORBA::UnknownUserException& e) {
+      call->outcome = RTMC_CALL_USER_EXCEPTION;
+      if (!any_to_cdr(e.exception(), little, call->exception)) {
+        return fail(RTMC_CORBA_EXCEPTION, "cannot encode the user exception");
+      }
+      raised = true;
+    }
+    if (!raised) {
+      CORBA::Exception* ex = req->env()->exception();
+      if (ex != nullptr) {
+        if (auto* sys = CORBA::SystemException::_downcast(ex)) {
+          call->setSystem(*sys);
+        } else if (auto* user = CORBA::UnknownUserException::_downcast(ex)) {
+          call->outcome = RTMC_CALL_USER_EXCEPTION;
+          if (!any_to_cdr(user->exception(), little, call->exception)) {
+            return fail(RTMC_CORBA_EXCEPTION,
+                        "cannot encode the user exception");
+          }
+        } else {
+          call->outcome = RTMC_CALL_SYSTEM_EXCEPTION;
+          call->system_id = "IDL:omg.org/CORBA/UNKNOWN:1.0";
+        }
+        raised = true;
+      }
+    }
+    if (!raised && !op.oneway) {
+      if (!op.is_void) {
+        if (!any_to_cdr(req->return_value(), little, call->result)) {
+          return fail(RTMC_CORBA_EXCEPTION, "cannot encode the result");
+        }
+        call->has_result = true;
+      }
+      call->has_out.assign(op.params.size(), false);
+      call->outs.resize(op.params.size());
+      for (std::size_t i = 0; i < op.params.size(); ++i) {
+        if (op.params[i].flags == CORBA::ARG_IN) { continue; }
+        CORBA::NamedValue_ptr nv = list->item(static_cast<CORBA::ULong>(i));
+        if (!any_to_cdr(*nv->value(), little, call->outs[i])) {
+          return fail(RTMC_CORBA_EXCEPTION, "cannot encode out argument " +
+                                                std::to_string(i));
+        }
+        call->has_out[i] = true;
+      }
+    }
+    *out = call.release();
+    return RTMC_OK;
+  }
+
+ private:
+  Interface* m_iface;
+  std::mutex m_mutex;
+};
+
 // ---------------------------------------------------------------------
 // The component
 // ---------------------------------------------------------------------
@@ -336,6 +820,17 @@ class ParamListener : public RTC::ConfigurationParamListener {
   Component* m_comp;
 };
 
+// A CorbaPort that knows its component (rtmc_corbaport).
+class BridgePort : public RTC::CorbaPort {
+ public:
+  BridgePort(const char* name, Component* owner)
+      : RTC::CorbaPort(name), m_owner(owner) {}
+  Component* owner() const { return m_owner; }
+
+ private:
+  Component* m_owner;
+};
+
 class Component : public RTC::DataFlowComponentBase {
  public:
   Component(RTC::Manager* m, const rtmc_component_vtable& vt)
@@ -347,6 +842,13 @@ class Component : public RTC::DataFlowComponentBase {
       m_user = nullptr;
       m_vt.destroy(u);
     }
+    // The ports first (a CorbaPort deactivates its providers), then the
+    // servants (the POA may still hold them: reference counted) and the
+    // consumers the ports referred to.
+    m_ports.clear();
+    for (BridgeServant* s : m_servants) { s->_remove_ref(); }
+    m_servants.clear();
+    m_consumers.clear();
   }
 
   void setUser(void* u) { m_user = u; }
@@ -451,6 +953,51 @@ class Component : public RTC::DataFlowComponentBase {
     return RTMC_OK;
   }
 
+  rtmc_status addCorbaPort(const char* name, BridgePort** out) {
+    auto port = std::make_unique<BridgePort>(name, this);
+    if (!addPort(static_cast<RTC::CorbaPort&>(*port))) {
+      return fail(RTMC_BAD_PARAMETER,
+                  std::string("cannot add port (name already used?): ") + name);
+    }
+    std::lock_guard<std::mutex> guard(m_portMutex);
+    *out = port.get();
+    m_ports.emplace_back(std::move(port));
+    return RTMC_OK;
+  }
+
+  rtmc_status registerProvider(BridgePort* port, const char* instance,
+                               const char* type, Interface* iface,
+                               rtmc_dispatch_fn dispatch,
+                               void (*release)(void*), void* user) {
+    auto* servant = new BridgeServant(iface, dispatch, release, user);
+    {
+      // Kept even when registration fails: the port may hold it already.
+      std::lock_guard<std::mutex> guard(m_portMutex);
+      m_servants.push_back(servant);
+    }
+    if (!port->registerProvider(instance, type, *servant)) {
+      return fail(RTMC_BAD_PARAMETER,
+                  std::string("CorbaPort::registerProvider failed for ") +
+                      type + "." + instance + " (name already used?)");
+    }
+    return RTMC_OK;
+  }
+
+  rtmc_status registerConsumer(BridgePort* port, const char* instance,
+                               const char* type, Interface* iface,
+                               BridgeConsumer** out) {
+    auto consumer = std::make_unique<BridgeConsumer>(iface);
+    if (!port->registerConsumer(instance, type, *consumer)) {
+      return fail(RTMC_BAD_PARAMETER,
+                  std::string("CorbaPort::registerConsumer failed for ") +
+                      type + "." + instance + " (name already used?)");
+    }
+    std::lock_guard<std::mutex> guard(m_portMutex);
+    *out = consumer.get();
+    m_consumers.emplace_back(std::move(consumer));
+    return RTMC_OK;
+  }
+
   // Every parameter of this component is bound through librtmc. Called
   // inside bindParameter too (m_bindMutex held), so it takes no lock.
   void notifyParam(const char* name, const char* value) {
@@ -469,6 +1016,8 @@ class Component : public RTC::DataFlowComponentBase {
   // has removed them, as member ports of a C++ component are.
   std::mutex m_portMutex;
   std::vector<std::unique_ptr<RTC::PortBase>> m_ports;
+  std::vector<BridgeServant*> m_servants;
+  std::vector<std::unique_ptr<BridgeConsumer>> m_consumers;
 };
 
 void ParamListener::operator()(const char* name, const char* value) {
@@ -1054,4 +1603,359 @@ rtmc_status rtmc_outport_write(rtmc_outport* p, rtmc_encode_fn encode,
   });
 }
 
+
+// ---- service ports -------------------------------------------------------
+
+rtmc_status rtmc_interface_create(const char* repo_id,
+                                  const char* const* base_ids,
+                                  const rtmc_operation_desc* ops,
+                                  uint32_t op_count, int little_endian,
+                                  rtmc_interface** out) {
+  return guarded("rtmc_interface_create", [&]() -> rtmc_status {
+    RTMC_REQUIRE(repo_id != nullptr && repo_id[0] != '\0' && out != nullptr,
+                 "repo_id or out is NULL or empty");
+    RTMC_REQUIRE(op_count == 0 || ops != nullptr, "ops is NULL");
+    *out = nullptr;
+    const bool little = little_endian != 0;
+    std::unique_ptr<Interface, void (*)(Interface*)> iface(
+        new Interface, [](Interface* i) { i->unref(); });
+    iface->repo_id = repo_id;
+    for (const char* const* b = base_ids; b != nullptr && *b != nullptr; ++b) {
+      iface->bases.emplace_back(*b);
+    }
+    for (uint32_t k = 0; k < op_count; ++k) {
+      const rtmc_operation_desc& d = ops[k];
+      RTMC_REQUIRE(d.name != nullptr && d.name[0] != '\0',
+                   "operation " + std::to_string(k) + " has no name");
+      RTMC_REQUIRE(d.param_count == 0 || d.params != nullptr,
+                   std::string("params of ") + d.name + " is NULL");
+      RTMC_REQUIRE(d.exception_count == 0 || d.exceptions != nullptr,
+                   std::string("exceptions of ") + d.name + " is NULL");
+      Operation op;
+      op.name = d.name;
+      op.oneway = d.oneway != 0;
+      rtmc::tc::Info info;
+      if (d.result_type.len == 0) {
+        static const uint8_t void_le[4] = {rtmc::tc::tk_void, 0, 0, 0};
+        static const uint8_t void_be[4] = {0, 0, 0, rtmc::tc::tk_void};
+        rtmc_bytes v{little ? void_le : void_be, 4};
+        if (rtmc_status st = typed_any(v, little, op.name + " result", op.result, info)) {
+          return st;
+        }
+      } else if (rtmc_status st = typed_any(d.result_type, little,
+                                            op.name + " result", op.result,
+                                            info)) {
+        return st;
+      }
+      op.is_void = info.resolved_kind == rtmc::tc::tk_void;
+      op.has_objref = info.has_objref;
+      for (uint32_t i = 0; i < d.param_count; ++i) {
+        const rtmc_param_desc& pd = d.params[i];
+        OpParam p;
+        p.name = pd.name != nullptr ? pd.name : "";
+        switch (pd.mode) {
+          case RTMC_PARAM_IN: p.flags = CORBA::ARG_IN; break;
+          case RTMC_PARAM_OUT: p.flags = CORBA::ARG_OUT; break;
+          case RTMC_PARAM_INOUT: p.flags = CORBA::ARG_INOUT; break;
+          default:
+            return fail(RTMC_BAD_PARAMETER, "parameter " + std::to_string(i) +
+                                                " of " + op.name +
+                                                " has a bad mode");
+        }
+        rtmc::tc::Info pinfo;
+        if (rtmc_status st = typed_any(pd.type, little,
+                                       op.name + " parameter " + std::to_string(i),
+                                       p.proto, pinfo)) {
+          return st;
+        }
+        if (pinfo.resolved_kind == rtmc::tc::tk_void) {
+          return fail(RTMC_BAD_PARAMETER, "parameter " + std::to_string(i) +
+                                              " of " + op.name + " is void");
+        }
+        if (pinfo.has_objref) { op.has_objref = true; }
+        if (op.oneway && p.flags != CORBA::ARG_IN) {
+          return fail(RTMC_BAD_PARAMETER,
+                      "oneway " + op.name + " has an out or inout parameter");
+        }
+        op.params.push_back(std::move(p));
+      }
+      for (uint32_t i = 0; i < d.exception_count; ++i) {
+        rtmc::tc::Info einfo;
+        CORBA::Any e;
+        if (rtmc_status st = typed_any(d.exceptions[i], little,
+                                       op.name + " exception " + std::to_string(i),
+                                       e, einfo)) {
+          return st;
+        }
+        if (einfo.kind != rtmc::tc::tk_except) {
+          return fail(RTMC_BAD_PARAMETER, "exception " + std::to_string(i) +
+                                              " of " + op.name +
+                                              " is not a tk_except TypeCode");
+        }
+        if (einfo.has_objref) { op.has_objref = true; }
+        op.exceptions.push_back(e);
+      }
+      if (op.oneway && (!op.is_void || !op.exceptions.empty())) {
+        return fail(RTMC_BAD_PARAMETER,
+                    "oneway " + op.name + " has a result or exceptions");
+      }
+      if (iface->by_name.count(op.name) != 0) {
+        return fail(RTMC_BAD_PARAMETER, "operation " + op.name + " twice");
+      }
+      iface->by_name.emplace(op.name, k);
+      iface->ops.push_back(std::move(op));
+    }
+    *out = reinterpret_cast<rtmc_interface*>(iface.release());
+    return RTMC_OK;
+  });
+}
+
+void rtmc_interface_release(rtmc_interface* iface) {
+  if (iface != nullptr) { iface_of(iface)->unref(); }
+}
+
+rtmc_status rtmc_interface_find_operation(rtmc_interface* iface,
+                                          const char* name,
+                                          uint32_t* out_index) {
+  return guarded("rtmc_interface_find_operation", [&]() -> rtmc_status {
+    RTMC_REQUIRE(iface != nullptr && name != nullptr && out_index != nullptr,
+                 "iface, name or out_index is NULL");
+    if (iface_of(iface)->find(name, out_index) == nullptr) {
+      return fail(RTMC_NOT_FOUND, std::string("no operation ") + name + " in " +
+                                      iface_of(iface)->repo_id);
+    }
+    return RTMC_OK;
+  });
+}
+
+rtmc_status rtmc_component_add_corbaport(rtmc_component* c, const char* name,
+                                         rtmc_corbaport** out) {
+  return guarded("rtmc_component_add_corbaport", [&]() -> rtmc_status {
+    RTMC_REQUIRE_COMPONENT(c);
+    RTMC_REQUIRE(name != nullptr && name[0] != '\0' && out != nullptr,
+                 "name or out is NULL or empty");
+    *out = nullptr;
+    BridgePort* port = nullptr;
+    rtmc_status st = comp_of(c)->addCorbaPort(name, &port);
+    *out = reinterpret_cast<rtmc_corbaport*>(port);
+    return st;
+  });
+}
+
+namespace {
+BridgePort* port_of(rtmc_corbaport* p) { return reinterpret_cast<BridgePort*>(p); }
+BridgeConsumer* consumer_of(rtmc_consumer* c) {
+  return reinterpret_cast<BridgeConsumer*>(c);
+}
+rtmc_status reply_any(const uint8_t* any, std::size_t len, int little_endian,
+                      CORBA::Any& out) {
+  RTMC_REQUIRE(any != nullptr && len != 0, "any is NULL or empty");
+  if (!any_from_cdr(any, len, little_endian != 0, out)) {
+    return fail(RTMC_BAD_PARAMETER, "not an any in CDR");
+  }
+  return RTMC_OK;
+}
+// Whether a value's type is the declared one.
+bool same_type(const CORBA::Any& value, const CORBA::Any& proto) {
+  CORBA::TypeCode_var a = value.type();
+  CORBA::TypeCode_var b = proto.type();
+  return a->equivalent(b.in());
+}
+}  // namespace
+
+rtmc_status rtmc_corbaport_register_provider(rtmc_corbaport* port,
+                                             const char* instance_name,
+                                             const char* type_name,
+                                             rtmc_interface* iface,
+                                             rtmc_dispatch_fn dispatch,
+                                             void (*release)(void*),
+                                             void* user) {
+  return guarded("rtmc_corbaport_register_provider", [&]() -> rtmc_status {
+    RTMC_REQUIRE(port != nullptr && iface != nullptr && dispatch != nullptr,
+                 "port, iface or dispatch is NULL");
+    RTMC_REQUIRE(instance_name != nullptr && instance_name[0] != '\0' &&
+                     type_name != nullptr && type_name[0] != '\0',
+                 "instance_name or type_name is NULL or empty");
+    BridgePort* p = port_of(port);
+    return p->owner()->registerProvider(p, instance_name, type_name,
+                                        iface_of(iface), dispatch, release,
+                                        user);
+  });
+}
+
+rtmc_status rtmc_reply_set_result(rtmc_reply* reply, const uint8_t* any,
+                                  size_t len, int little_endian) {
+  return guarded("rtmc_reply_set_result", [&]() -> rtmc_status {
+    RTMC_REQUIRE(reply != nullptr, "reply is NULL");
+    if (reply->op.is_void) {
+      return fail(RTMC_BAD_PARAMETER, "operation " + reply->op.name + " is void");
+    }
+    CORBA::Any value;
+    if (rtmc_status st = reply_any(any, len, little_endian, value)) { return st; }
+    if (!same_type(value, reply->op.result)) {
+      return fail(RTMC_BAD_PARAMETER,
+                  "the result of " + reply->op.name + " has another type");
+    }
+    reply->result = value;
+    reply->has_result = true;
+    return RTMC_OK;
+  });
+}
+
+rtmc_status rtmc_reply_set_out(rtmc_reply* reply, uint32_t index,
+                               const uint8_t* any, size_t len,
+                               int little_endian) {
+  return guarded("rtmc_reply_set_out", [&]() -> rtmc_status {
+    RTMC_REQUIRE(reply != nullptr, "reply is NULL");
+    const auto& params = reply->op.params;
+    if (index >= params.size() || params[index].flags == CORBA::ARG_IN) {
+      return fail(RTMC_BAD_PARAMETER, "parameter " + std::to_string(index) +
+                                          " of " + reply->op.name +
+                                          " is not out or inout");
+    }
+    CORBA::Any value;
+    if (rtmc_status st = reply_any(any, len, little_endian, value)) { return st; }
+    if (!same_type(value, params[index].proto)) {
+      return fail(RTMC_BAD_PARAMETER, "parameter " + std::to_string(index) +
+                                          " of " + reply->op.name +
+                                          " has another type");
+    }
+    reply->outs[index] = value;
+    reply->has_out[index] = true;
+    return RTMC_OK;
+  });
+}
+
+rtmc_status rtmc_reply_set_user_exception(rtmc_reply* reply, const uint8_t* any,
+                                          size_t len, int little_endian) {
+  return guarded("rtmc_reply_set_user_exception", [&]() -> rtmc_status {
+    RTMC_REQUIRE(reply != nullptr, "reply is NULL");
+    CORBA::Any value;
+    if (rtmc_status st = reply_any(any, len, little_endian, value)) { return st; }
+    bool declared = false;
+    for (const auto& e : reply->op.exceptions) {
+      if (same_type(value, e)) { declared = true; }
+    }
+    if (!declared) {
+      return fail(RTMC_BAD_PARAMETER,
+                  "not an exception that " + reply->op.name + " raises");
+    }
+    reply->exception = value;
+    reply->user_exception = true;
+    return RTMC_OK;
+  });
+}
+
+rtmc_status rtmc_reply_set_system_exception(rtmc_reply* reply, const char* name,
+                                            uint32_t minor, int32_t completed) {
+  return guarded("rtmc_reply_set_system_exception", [&]() -> rtmc_status {
+    RTMC_REQUIRE(reply != nullptr && name != nullptr, "reply or name is NULL");
+    reply->system_exception = true;
+    reply->system_name = name;
+    reply->minor = minor;
+    reply->completed = completed;
+    return RTMC_OK;
+  });
+}
+
+rtmc_status rtmc_corbaport_register_consumer(rtmc_corbaport* port,
+                                             const char* instance_name,
+                                             const char* type_name,
+                                             rtmc_interface* iface,
+                                             rtmc_consumer** out) {
+  return guarded("rtmc_corbaport_register_consumer", [&]() -> rtmc_status {
+    RTMC_REQUIRE(port != nullptr && iface != nullptr && out != nullptr,
+                 "port, iface or out is NULL");
+    RTMC_REQUIRE(instance_name != nullptr && instance_name[0] != '\0' &&
+                     type_name != nullptr && type_name[0] != '\0',
+                 "instance_name or type_name is NULL or empty");
+    *out = nullptr;
+    BridgePort* p = port_of(port);
+    BridgeConsumer* consumer = nullptr;
+    rtmc_status st = p->owner()->registerConsumer(
+        p, instance_name, type_name, iface_of(iface), &consumer);
+    *out = reinterpret_cast<rtmc_consumer*>(consumer);
+    return st;
+  });
+}
+
+int rtmc_consumer_is_connected(rtmc_consumer* c) {
+  if (c == nullptr) { return 0; }
+  CORBA::Object_var obj = consumer_of(c)->object();
+  return CORBA::is_nil(obj) ? 0 : 1;
+}
+
+rtmc_status rtmc_consumer_invoke(rtmc_consumer* c, uint32_t op_index,
+                                 const rtmc_bytes* args, uint32_t arg_count,
+                                 int little_endian, rtmc_call** out) {
+  return guarded("rtmc_consumer_invoke", [&]() -> rtmc_status {
+    RTMC_REQUIRE(c != nullptr && out != nullptr, "consumer or out is NULL");
+    *out = nullptr;
+    return consumer_of(c)->invoke(op_index, args, arg_count,
+                                  little_endian != 0, out);
+  });
+}
+
+int32_t rtmc_call_outcome(const rtmc_call* call) {
+  return call != nullptr ? call->outcome : RTMC_CALL_SYSTEM_EXCEPTION;
+}
+
+rtmc_status rtmc_call_result(const rtmc_call* call, rtmc_bytes* out) {
+  return guarded("rtmc_call_result", [&]() -> rtmc_status {
+    RTMC_REQUIRE(call != nullptr && out != nullptr, "call or out is NULL");
+    *out = rtmc_bytes{nullptr, 0};
+    if (call->outcome != RTMC_CALL_OK) {
+      return fail(RTMC_NOT_FOUND, "the call raised an exception");
+    }
+    if (call->has_result) {
+      *out = rtmc_bytes{call->result.data(), call->result.size()};
+    }
+    return RTMC_OK;
+  });
+}
+
+rtmc_status rtmc_call_out(const rtmc_call* call, uint32_t index,
+                          rtmc_bytes* out) {
+  return guarded("rtmc_call_out", [&]() -> rtmc_status {
+    RTMC_REQUIRE(call != nullptr && out != nullptr, "call or out is NULL");
+    *out = rtmc_bytes{nullptr, 0};
+    if (call->outcome != RTMC_CALL_OK || index >= call->has_out.size() ||
+        !call->has_out[index]) {
+      return fail(RTMC_NOT_FOUND, "no out value " + std::to_string(index));
+    }
+    *out = rtmc_bytes{call->outs[index].data(), call->outs[index].size()};
+    return RTMC_OK;
+  });
+}
+
+rtmc_status rtmc_call_user_exception(const rtmc_call* call, rtmc_bytes* out) {
+  return guarded("rtmc_call_user_exception", [&]() -> rtmc_status {
+    RTMC_REQUIRE(call != nullptr && out != nullptr, "call or out is NULL");
+    *out = rtmc_bytes{nullptr, 0};
+    if (call->outcome != RTMC_CALL_USER_EXCEPTION) {
+      return fail(RTMC_NOT_FOUND, "the call raised no user exception");
+    }
+    *out = rtmc_bytes{call->exception.data(), call->exception.size()};
+    return RTMC_OK;
+  });
+}
+
+rtmc_status rtmc_call_system_exception(const rtmc_call* call,
+                                       const char** repo_id, uint32_t* minor,
+                                       int32_t* completed) {
+  return guarded("rtmc_call_system_exception", [&]() -> rtmc_status {
+    RTMC_REQUIRE(call != nullptr, "call is NULL");
+    if (call->outcome != RTMC_CALL_SYSTEM_EXCEPTION) {
+      return fail(RTMC_NOT_FOUND, "the call raised no system exception");
+    }
+    if (repo_id != nullptr) { *repo_id = call->system_id.c_str(); }
+    if (minor != nullptr) { *minor = call->minor; }
+    if (completed != nullptr) { *completed = call->completed; }
+    return RTMC_OK;
+  });
+}
+
+void rtmc_call_free(rtmc_call* call) { delete call; }
+
 }  // extern "C"
+

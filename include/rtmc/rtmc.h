@@ -11,8 +11,10 @@
  *   calling thread.
  * - Strings that librtmc returns are allocated by librtmc and must be
  *   released with rtmc_free().
- * - Handles (rtmc_manager, rtmc_component, rtmc_inport, rtmc_outport) are
- *   owned by the C++ side; the caller never frees them.
+ * - Handles (rtmc_manager, rtmc_component, rtmc_inport, rtmc_outport,
+ *   rtmc_corbaport, rtmc_consumer) are owned by the C++ side; the caller
+ *   never frees them. rtmc_interface is reference counted
+ *   (rtmc_interface_release) and rtmc_call is freed with rtmc_call_free.
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
@@ -43,7 +45,7 @@ extern "C" {
 /* Incompatible change: MAJOR goes up. New functions or new vtable entries
  * appended at the end: MINOR goes up. */
 #define RTMC_ABI_MAJOR 0
-#define RTMC_ABI_MINOR 2
+#define RTMC_ABI_MINOR 3
 
 /* (major << 16) | minor of the loaded library. A binding accepts the library
  * when the major matches and the minor is at least the one it was built for. */
@@ -365,6 +367,192 @@ typedef int32_t (*rtmc_encode_fn)(void *ctx, int little_endian,
  * RTMC_BAD_PARAMETER when encode gave up. */
 RTMC_API rtmc_status rtmc_outport_write(rtmc_outport *p, rtmc_encode_fn encode,
                                         void *ctx, int *out_ok);
+
+/* ------------------------------------------------------------------ */
+/* Service ports (since ABI 0.3)                                       */
+/*                                                                     */
+/* A CorbaPort provides and requires interfaces as in C++. The C++     */
+/* side never knows the interface types: a provided interface is a     */
+/* DSI servant (PortableServer::DynamicImplementation) and a required  */
+/* one is called through DII (CORBA::Request), both built from an      */
+/* interface description that the language side gives as TypeCodes.   */
+/*                                                                     */
+/* Values cross the API as anys in CDR: the TypeCode followed by the   */
+/* value, from offset 0, in the byte order the call names (the CDR of  */
+/* an any, without an encapsulation's byte order octet). TypeCodes are */
+/* CDR in the same way. Operations whose parameters, result or         */
+/* exceptions hold object references are not supported yet.           */
+/* ------------------------------------------------------------------ */
+
+typedef struct rtmc_interface rtmc_interface;
+typedef struct rtmc_corbaport rtmc_corbaport;
+typedef struct rtmc_consumer rtmc_consumer;
+typedef struct rtmc_reply rtmc_reply;
+typedef struct rtmc_call rtmc_call;
+
+/* A byte buffer the caller owns (or librtmc owns, where it says so). */
+typedef struct rtmc_bytes {
+  const uint8_t *data;
+  size_t len;
+} rtmc_bytes;
+
+/* Parameter modes (CORBA::ARG_IN, ARG_OUT, ARG_INOUT). */
+enum { RTMC_PARAM_IN = 1, RTMC_PARAM_OUT = 2, RTMC_PARAM_INOUT = 3 };
+
+typedef struct rtmc_param_desc {
+  const char *name;
+  int32_t mode;    /* RTMC_PARAM_* */
+  rtmc_bytes type; /* TypeCode CDR */
+} rtmc_param_desc;
+
+typedef struct rtmc_operation_desc {
+  const char *name;
+  int32_t oneway;         /* non-zero for a oneway operation */
+  rtmc_bytes result_type; /* TypeCode CDR; len 0 means void */
+  const rtmc_param_desc *params;
+  uint32_t param_count;
+  const rtmc_bytes *exceptions; /* TypeCode CDR of each user exception */
+  uint32_t exception_count;
+} rtmc_operation_desc;
+
+/* Makes an interface description: its repository id, the repository ids
+ * of its base interfaces (NULL-terminated, NULL for none), and its
+ * operations, including the inherited ones (op_index below is the
+ * position in ops). Every TypeCode is CDR in the byte order little_endian
+ * names. Everything is copied. Fails with RTMC_BAD_PARAMETER for a
+ * TypeCode that cannot be read, a duplicate operation name, or a oneway
+ * operation with a result, out / inout parameters or exceptions.
+ * Release *out with rtmc_interface_release. */
+RTMC_API rtmc_status rtmc_interface_create(const char *repo_id,
+                                           const char *const *base_ids,
+                                           const rtmc_operation_desc *ops,
+                                           uint32_t op_count,
+                                           int little_endian,
+                                           rtmc_interface **out);
+
+/* Drops the caller's reference; providers and consumers keep their own.
+ * NULL is ignored. */
+RTMC_API void rtmc_interface_release(rtmc_interface *iface);
+
+/* The position of an operation in the description. */
+RTMC_API rtmc_status rtmc_interface_find_operation(rtmc_interface *iface,
+                                                   const char *name,
+                                                   uint32_t *out_index);
+
+/* Adds a CorbaPort named `name` to the component (addPort in C++).
+ * Usually called from on_initialize, then followed by the
+ * register_provider / register_consumer calls of the port. The port lives
+ * as long as the component. Fails with RTMC_BAD_PARAMETER when the
+ * component already has a port of that name. */
+RTMC_API rtmc_status rtmc_component_add_corbaport(rtmc_component *c,
+                                                  const char *name,
+                                                  rtmc_corbaport **out);
+
+/* Called for each request to a provided interface, on an ORB thread (more
+ * than one at a time when requests come concurrently). args has one entry
+ * per parameter of the operation: the any CDR of an in or inout argument,
+ * {NULL, 0} for an out one, in the byte order little_endian names (the
+ * host's). args and reply are valid only during the call. The callback
+ * gives the result, out / inout values or an exception through the
+ * rtmc_reply_* functions and returns 0; a non-zero return without an
+ * exception set replies CORBA::UNKNOWN. For a oneway operation the reply
+ * is not sent anywhere. */
+typedef int32_t (*rtmc_dispatch_fn)(void *user, uint32_t op_index,
+                                    const rtmc_bytes *args, uint32_t arg_count,
+                                    int little_endian, rtmc_reply *reply);
+
+/* Registers a provided interface (CorbaPort::registerProvider):
+ * instance_name and type_name are the port interface's names that
+ * connectors match. dispatch serves its requests with `user`; release
+ * (may be NULL) is called once with `user` when the servant is destroyed,
+ * after its last dispatch, on any thread. */
+RTMC_API rtmc_status rtmc_corbaport_register_provider(
+    rtmc_corbaport *port, const char *instance_name, const char *type_name,
+    rtmc_interface *iface, rtmc_dispatch_fn dispatch, void (*release)(void *),
+    void *user);
+
+/* The result (for a non-void operation; required) and the out / inout
+ * values (index: the parameter's position; each required) of a normal
+ * reply, as any CDR in the byte order little_endian names. The value's
+ * type must be the declared one. */
+RTMC_API rtmc_status rtmc_reply_set_result(rtmc_reply *reply,
+                                           const uint8_t *any, size_t len,
+                                           int little_endian);
+RTMC_API rtmc_status rtmc_reply_set_out(rtmc_reply *reply, uint32_t index,
+                                        const uint8_t *any, size_t len,
+                                        int little_endian);
+
+/* Replies a user exception: an any CDR whose TypeCode is a tk_except one
+ * of the operation's raises clause. */
+RTMC_API rtmc_status rtmc_reply_set_user_exception(rtmc_reply *reply,
+                                                   const uint8_t *any,
+                                                   size_t len,
+                                                   int little_endian);
+
+/* Completion status of a system exception (CORBA::CompletionStatus). */
+enum {
+  RTMC_COMPLETED_YES = 0,
+  RTMC_COMPLETED_NO = 1,
+  RTMC_COMPLETED_MAYBE = 2
+};
+
+/* Replies a standard system exception, by name ("BAD_PARAM") or
+ * repository id ("IDL:omg.org/CORBA/BAD_PARAM:1.0"). An unknown name
+ * replies UNKNOWN. */
+RTMC_API rtmc_status rtmc_reply_set_system_exception(rtmc_reply *reply,
+                                                     const char *name,
+                                                     uint32_t minor,
+                                                     int32_t completed);
+
+/* Registers a required interface (CorbaPort::registerConsumer). The
+ * consumer is connected when a connector gives it a provider's object. */
+RTMC_API rtmc_status rtmc_corbaport_register_consumer(
+    rtmc_corbaport *port, const char *instance_name, const char *type_name,
+    rtmc_interface *iface, rtmc_consumer **out);
+
+/* 1 when the consumer has an object to call, else 0. */
+RTMC_API int rtmc_consumer_is_connected(rtmc_consumer *c);
+
+/* Calls operation op_index of the consumer's interface on its object
+ * (DII), on the calling thread. args has one entry per parameter: the
+ * any CDR of each in and inout argument in the byte order little_endian
+ * names (out entries are ignored and may be {NULL, 0}). Returns RTMC_OK
+ * with *out set when the call was made, whatever its outcome (a reply, a
+ * user exception, a system exception), and RTMC_BAD_STATE when the
+ * consumer is not connected. Free *out with rtmc_call_free. */
+RTMC_API rtmc_status rtmc_consumer_invoke(rtmc_consumer *c, uint32_t op_index,
+                                          const rtmc_bytes *args,
+                                          uint32_t arg_count,
+                                          int little_endian, rtmc_call **out);
+
+/* Outcome of a call. */
+enum {
+  RTMC_CALL_OK = 0,
+  RTMC_CALL_USER_EXCEPTION = 1,
+  RTMC_CALL_SYSTEM_EXCEPTION = 2
+};
+
+RTMC_API int32_t rtmc_call_outcome(const rtmc_call *call);
+
+/* The result (len 0 for void and oneway operations) and the out / inout
+ * values of RTMC_CALL_OK, and the exception of RTMC_CALL_USER_EXCEPTION,
+ * as any CDR in the byte order of the invoke. The bytes belong to the
+ * call. RTMC_NOT_FOUND when the call has no such value. */
+RTMC_API rtmc_status rtmc_call_result(const rtmc_call *call, rtmc_bytes *out);
+RTMC_API rtmc_status rtmc_call_out(const rtmc_call *call, uint32_t index,
+                                   rtmc_bytes *out);
+RTMC_API rtmc_status rtmc_call_user_exception(const rtmc_call *call,
+                                              rtmc_bytes *out);
+
+/* The system exception of RTMC_CALL_SYSTEM_EXCEPTION: its repository id
+ * ("IDL:omg.org/CORBA/TRANSIENT:1.0"; belongs to the call), minor code
+ * and completion status (RTMC_COMPLETED_*). Each out pointer may be NULL. */
+RTMC_API rtmc_status rtmc_call_system_exception(const rtmc_call *call,
+                                                const char **repo_id,
+                                                uint32_t *minor,
+                                                int32_t *completed);
+
+RTMC_API void rtmc_call_free(rtmc_call *call);
 
 #ifdef __cplusplus
 }
