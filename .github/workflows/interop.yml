@@ -20,11 +20,11 @@ env:
   OPENRTM_REF: a40758c0c3aa2c7c859ec98e87899edcf4a584f7
   # rustorb's fork of OpenRTM-aist that builds with -DCORBA=rustorb.
   OPENRTM_RUSTORB_REPO: rustorb/OpenRTM-aist
-  OPENRTM_RUSTORB_REF: a9d114c6aa2ff822b7c103efb5b7bcbb122fcf05
+  OPENRTM_RUSTORB_REF: 34003be4e19d635221d1797cb845b428be1f5064
   # rustorb: C++ (classic mapping) for the rustorb build of OpenRTM-aist,
   # Python (OpenRTM-aist-Python and rtshell run on it), and the Ruby and
-  # .NET runtimes with Rustorb::Cdr / Rustorb.Cdr (not released yet).
-  RUSTORB_REF: 1779519019972f1f5aa69bae4e4fefe3b7acd467
+  # .NET runtimes with Rustorb::Cdr / Rustorb.Cdr: the v0.9.0 release.
+  RUSTORB_REF: 0acbe285caec3a4c95bd42bfbe528633d10d1d5d
   # (not RUSTORB_IDL: the .NET build takes that as the rustorb-idl command)
   RUSTORB_IDL_PACKAGES: rustorb-idl==0.9.0 idl_parser==0.6.2
   # The bindings under test.
