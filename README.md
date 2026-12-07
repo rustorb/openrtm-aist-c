@@ -20,13 +20,16 @@ without changing OpenRTM-aist. The design is in rustorb's
 | --- | --- |
 | Manager, factories, lifecycle callbacks, `exit`, IOR, execution context rate and activation, logger, string configuration parameters, ABI version | done (rustorb#288) |
 | Data ports: InPort / OutPort with CDR bytes, push / pull, `corba_cdr` / `shared_memory`, per-connector byte order, ABI 0.2 | done (rustorb#289) |
-| Service ports (DSI / DII bridge) | next (rustorb#290) |
+| Service ports: CorbaPort with provided interfaces (DSI) and required ones (DII), values as anys in CDR, user / system exceptions, oneway, ABI 0.3 | done (rustorb#290) |
+| Ruby gem, .NET package | next (rustorb#291, rustorb#292) |
 
 Tested with OpenRTM-aist 2.1.0 (a40758c) on omniORB 4.3 (CI, Ubuntu 24.04) and,
 locally, on rustorb (the `-DCORBA=rustorb` build of
 [rustorb/OpenRTM-aist](https://github.com/rustorb/OpenRTM-aist)): the same
 source and the same tests. Pull connectors on rustorb need rustorb after
 0.8.2 (rustorb's classic C++ `Any` took ownership of an inserted `char*`).
+The tests build a C++ peer from `tests/idl/RtmcTest.idl` with the ORB's IDL
+compiler (`omniidl`, or `rustorb-idl` from `pip install rustorb-idl`).
 
 ## Building
 
@@ -90,6 +93,7 @@ int main(int argc, char **argv) {
 - **Configuration**: parameters are bound as strings; the language side converts them. `on_config_update(user, name, value)` reports each new value.
 - **Signals**: `RTMC_INIT_KEEP_HOST_SIGNALS` keeps the host's SIGINT handler (Ruby, .NET); the host then calls `rtmc_manager_terminate()`.
 - **Data ports**: `rtmc_component_add_inport` / `rtmc_component_add_outport(comp, name, "IDL:RTC/TimedLong:1.0", &port)` add a type-erased port whose `dataport.data_type` is the given repository id. Data crosses as CDR bytes (no byte order octet, aligned from offset 0), which the language side converts with its own IDL types. `rtmc_outport_write(port, encode, ctx, &ok)` calls `encode(ctx, little_endian, sink)` once per byte order the connectors use (`serializer.cdr.endian`) and the sample goes to every connector; `rtmc_inport_read(port, connector_name, &data, &len, &little_endian, &read)` returns the next sample's bytes, valid until the next read. `rtmc_inport_is_new` / `is_empty` are those of `InPort<T>`. Connector types, push / pull and buffer policies are OpenRTM's; the in-process `direct` interface type, which needs the C++ type, is not offered.
+- **Service ports**: `rtmc_component_add_corbaport(comp, "port", &port)` adds a `CorbaPort`. An interface is described once with `rtmc_interface_create(repo_id, base_ids, ops, n, little_endian, &iface)`: per operation its name, oneway, result TypeCode, parameters (name, mode, TypeCode) and user exception TypeCodes, each TypeCode as CDR (the language side's IDL compiler output already has them). `rtmc_corbaport_register_provider(port, "calc", "Calc", iface, dispatch, release, user)` serves the interface with a DSI servant: each request calls `dispatch(user, op_index, args, n, little_endian, reply)` on an ORB thread with the in / inout arguments as anys in CDR, and the callback answers with `rtmc_reply_set_result` / `_set_out` / `_set_user_exception` / `_set_system_exception`. `rtmc_corbaport_register_consumer(port, "calc", "Calc", iface, &consumer)` gives a consumer that `rtmc_consumer_invoke(consumer, op_index, args, n, little_endian, &call)` calls through DII; `rtmc_call_outcome` tells a reply from a user or system exception, and `rtmc_call_result` / `_out` / `_user_exception` / `_system_exception` give the values (free the call with `rtmc_call_free`). An any in CDR is its TypeCode followed by its value, aligned from offset 0; a user exception's value starts with its repository id. The C++ side never knows the types, so nothing depends on the ORB: `librtmc` makes a typed `CORBA::Any` from each TypeCode by appending a default value and reading it with OpenRTM's `CORBA_CdrMemoryStream`. Operations with object references are refused for now (`NO_IMPLEMENT` to callers, `RTMC_BAD_PARAMETER` to invoke).
 - **ABI**: `rtmc_abi_version()` returns `(major << 16) | minor`. A binding accepts the library when the major matches `RTMC_ABI_MAJOR` and the minor is at least the one it was built with. Adding functions or vtable entries raises the minor; anything incompatible raises the major.
 
 ## License

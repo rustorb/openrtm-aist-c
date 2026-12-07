@@ -5,7 +5,7 @@
 #
 # SPDX-License-Identifier: LGPL-2.1-or-later
 cmake_minimum_required(VERSION 3.16)
-project(librtmc VERSION 0.2.0 LANGUAGES C CXX)
+project(librtmc VERSION 0.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -19,7 +19,7 @@ option(RTMC_BUILD_TESTS "Build the C unit tests" ON)
 find_package(OpenRTM 2 REQUIRED)
 message(STATUS "librtmc: OpenRTM-aist ${OPENRTM_VERSION} on ${OPENRTM_ORB}")
 
-add_library(rtmc SHARED src/rtmc.cpp)
+add_library(rtmc SHARED src/rtmc.cpp src/typecode_default.cpp)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(rtmc PRIVATE -Wall -Wextra)
 endif()
