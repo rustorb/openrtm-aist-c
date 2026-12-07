@@ -9,10 +9,21 @@
 #define RTMC_BUILDING 1
 #include "rtmc/rtmc.h"
 
+#include <coil/stringutil.h>
+#include <rtm/ByteDataStreamBase.h>
+#include <rtm/CdrBufferBase.h>
 #include <rtm/ConfigurationListener.h>
 #include <rtm/DataFlowComponentBase.h>
 #include <rtm/Factory.h>
+#include <rtm/InPortBase.h>
+#include <rtm/InPortConnector.h>
+#include <rtm/InPortConsumer.h>
+#include <rtm/InPortProvider.h>
 #include <rtm/Manager.h>
+#include <rtm/OutPortBase.h>
+#include <rtm/OutPortConnector.h>
+#include <rtm/OutPortConsumer.h>
+#include <rtm/OutPortProvider.h>
 #include <rtm/version.h>
 
 #include <algorithm>
@@ -23,8 +34,10 @@
 #include <exception>
 #include <list>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -105,6 +118,207 @@ bool locked_string_to(std::string& var, const char* str) {
   var = str;
   return true;
 }
+
+
+// ---------------------------------------------------------------------
+// Data ports
+//
+// InPort<T> / OutPort<T> are the only parts of OpenRTM's data ports that
+// know the data type; the connectors move ByteDataStreamBase bytes. These
+// two classes stand in for them with CDR bytes that the language side
+// encodes and decodes (docs/openrtm-ruby-dotnet.md in rustorb).
+// ---------------------------------------------------------------------
+
+// CDR bytes as OpenRTM's connectors read and write them.
+class RawCdrStream : public RTC::ByteDataStreamBase {
+ public:
+  void writeData(const unsigned char* buffer, unsigned long length) override {
+    m_buf.assign(buffer, buffer + length);
+  }
+  void readData(unsigned char* buffer, unsigned long length) const override {
+    std::memcpy(buffer, m_buf.data(),
+                std::min<std::size_t>(length, m_buf.size()));
+  }
+  unsigned long getDataLength() const override {
+    return static_cast<unsigned long>(m_buf.size());
+  }
+  void isLittleEndian(bool little_endian) override { m_little = little_endian; }
+
+  bool little() const { return m_little; }
+  std::vector<unsigned char>& bytes() { return m_buf; }
+
+ private:
+  std::vector<unsigned char> m_buf;
+  bool m_little{true};
+};
+
+// The "direct" interface type hands typed values between InPort<T> and
+// OutPort<T> of one process, which a type-erased port cannot do: it is
+// taken out of the interface types the port offers (the provider_types /
+// consumer_types port properties, which OpenRTM already honours).
+void without_direct(coil::Properties& prop, const char* key,
+                    const coil::vstring& available) {
+  std::string current = prop.getProperty(key);
+  coil::vstring types;
+  if (current.empty() || coil::normalize(current) == "all") {
+    types = available;
+  } else {
+    types = coil::split(current, ",", true);
+  }
+  std::string joined;
+  for (auto& t : types) {
+    std::string name = coil::eraseBothEndsBlank(t);
+    if (coil::normalize(name) == "direct" || name.empty()) { continue; }
+    if (!joined.empty()) { joined += ","; }
+    joined += name;
+  }
+  prop.setProperty(key, joined);
+}
+
+class CdrInPort : public RTC::InPortBase {
+ public:
+  CdrInPort(const char* name, const char* data_type)
+      : RTC::InPortBase(name, data_type) {
+    addProperty("dataport.marshaling_types", "cdr");
+  }
+
+  void init(coil::Properties& prop) override {
+    without_direct(prop, "provider_types",
+                   RTC::InPortProviderFactory::instance().getIdentifiers());
+    without_direct(prop, "consumer_types",
+                   RTC::OutPortConsumerFactory::instance().getIdentifiers());
+    RTC::InPortBase::init(prop);
+  }
+
+  // InPortBase::read: the value lives on the language side, so reading is
+  // done by readBytes.
+  bool read(std::string /*name*/) override { return false; }
+
+  uint32_t connectorCount() {
+    std::lock_guard<std::mutex> guard(m_connectorsMutex);
+    return static_cast<uint32_t>(m_connectors.size());
+  }
+
+  bool isNew() {
+    std::lock_guard<std::mutex> guard(m_connectorsMutex);
+    if (m_connectors.empty()) { return false; }
+    RTC::CdrBufferBase* buf = m_connectors[0]->getBuffer();
+    return buf != nullptr && buf->readable() > 0;
+  }
+
+  bool isEmpty() {
+    std::lock_guard<std::mutex> guard(m_connectorsMutex);
+    if (m_connectors.empty()) { return true; }
+    RTC::CdrBufferBase* buf = m_connectors[0]->getBuffer();
+    return buf == nullptr || buf->readable() == 0;
+  }
+
+  rtmc_status readBytes(const char* connector_name, const uint8_t** data,
+                        size_t* len, int* little_endian, int* out_read) {
+    *out_read = 0;
+    if (data != nullptr) { *data = nullptr; }
+    if (len != nullptr) { *len = 0; }
+    if (little_endian != nullptr) { *little_endian = 1; }
+
+    std::lock_guard<std::mutex> guard(m_connectorsMutex);
+    if (m_connectors.empty()) { return RTMC_OK; }
+    RTC::InPortConnector* connector = nullptr;
+    if (connector_name == nullptr || connector_name[0] == '\0') {
+      connector = m_connectors[0];
+    } else {
+      for (auto* con : m_connectors) {
+        if (std::strcmp(con->name(), connector_name) == 0) { connector = con; }
+      }
+      if (connector == nullptr) {
+        return fail(RTMC_NOT_FOUND,
+                    std::string("no connector named ") + connector_name);
+      }
+    }
+    m_sample.isLittleEndian(connector->isLittleEndian());
+    RTC::DataPortStatus ret = connector->read(&m_sample);
+    if (ret != RTC::DataPortStatus::PORT_OK) { return RTMC_OK; }
+    *out_read = 1;
+    if (data != nullptr) { *data = m_sample.bytes().data(); }
+    if (len != nullptr) { *len = m_sample.bytes().size(); }
+    if (little_endian != nullptr) {
+      *little_endian = connector->isLittleEndian() ? 1 : 0;
+    }
+    return RTMC_OK;
+  }
+
+ private:
+  RawCdrStream m_sample;  // the bytes of the last read
+};
+
+}  // namespace
+
+struct rtmc_sink {
+  std::vector<unsigned char>* bytes;
+};
+
+namespace {
+
+class CdrOutPort : public RTC::OutPortBase {
+ public:
+  CdrOutPort(const char* name, const char* data_type)
+      : RTC::OutPortBase(name, data_type) {
+    addProperty("dataport.marshaling_types", "cdr");
+  }
+
+  void init(coil::Properties& prop) override {
+    without_direct(prop, "provider_types",
+                   RTC::OutPortProviderFactory::instance().getIdentifiers());
+    without_direct(prop, "consumer_types",
+                   RTC::InPortConsumerFactory::instance().getIdentifiers());
+    RTC::OutPortBase::init(prop);
+  }
+
+  // OutPortBase::write(): there is no C++ value to write.
+  bool write() override { return false; }
+
+  uint32_t connectorCount() {
+    std::lock_guard<std::mutex> guard(m_connectorsMutex);
+    return static_cast<uint32_t>(m_connectors.size());
+  }
+
+  rtmc_status writeEncoded(rtmc_encode_fn encode, void* ctx, bool& all_ok) {
+    all_ok = true;
+    std::vector<std::string> lost;
+    {
+      std::lock_guard<std::mutex> guard(m_connectorsMutex);
+      if (m_connectors.empty()) {
+        all_ok = false;
+        return RTMC_OK;
+      }
+      // One encoding per byte order, shared by the connectors that use it.
+      RawCdrStream streams[2];
+      bool encoded[2] = {false, false};
+      for (auto* connector : m_connectors) {
+        const bool little = connector->isLittleEndian();
+        RawCdrStream& s = streams[little ? 1 : 0];
+        if (!encoded[little ? 1 : 0]) {
+          s.bytes().clear();
+          s.isLittleEndian(little);
+          rtmc_sink sink{&s.bytes()};
+          if (encode(ctx, little ? 1 : 0, &sink) != 0) {
+            all_ok = false;
+            return fail(RTMC_BAD_PARAMETER, "the encode callback failed");
+          }
+          encoded[little ? 1 : 0] = true;
+        }
+        RTC::DataPortStatus ret = connector->write(&s);
+        if (ret == RTC::DataPortStatus::PORT_OK) { continue; }
+        all_ok = false;
+        if (ret == RTC::DataPortStatus::CONNECTION_LOST) {
+          RTC_WARN(("connection_lost id: %s", connector->id()));
+          lost.emplace_back(connector->id());
+        }
+      }
+    }
+    for (auto& id : lost) { disconnect(id.c_str()); }
+    return RTMC_OK;
+  }
+};
 
 // ---------------------------------------------------------------------
 // The component
@@ -217,6 +431,26 @@ class Component : public RTC::DataFlowComponentBase {
     return out_string(copy, out);
   }
 
+  template <class Port>
+  rtmc_status addDataPort(const char* name, const char* data_type,
+                          Port** out) {
+    auto port = std::make_unique<Port>(name, data_type);
+    bool added;
+    if constexpr (std::is_base_of<RTC::InPortBase, Port>::value) {
+      added = addInPort(name, *port);
+    } else {
+      added = addOutPort(name, *port);
+    }
+    if (!added) {
+      return fail(RTMC_BAD_PARAMETER,
+                  std::string("cannot add port (name already used?): ") + name);
+    }
+    std::lock_guard<std::mutex> guard(m_portMutex);
+    *out = port.get();
+    m_ports.emplace_back(std::move(port));
+    return RTMC_OK;
+  }
+
   // Every parameter of this component is bound through librtmc. Called
   // inside bindParameter too (m_bindMutex held), so it takes no lock.
   void notifyParam(const char* name, const char* value) {
@@ -231,6 +465,10 @@ class Component : public RTC::DataFlowComponentBase {
   std::list<std::string> m_values;  // stable addresses for bindParameter
   std::map<std::string, std::string*> m_params;
   bool m_listenerAdded{false};
+  // Data ports: deleted with the component, after RTObject_impl::finalize
+  // has removed them, as member ports of a C++ component are.
+  std::mutex m_portMutex;
+  std::vector<std::unique_ptr<RTC::PortBase>> m_ports;
 };
 
 void ParamListener::operator()(const char* name, const char* value) {
@@ -716,6 +954,103 @@ rtmc_status rtmc_component_activate_config_set(rtmc_component* c,
                   std::string("no configuration set ") + set_id);
     }
     return RTMC_OK;
+  });
+}
+
+// ---- data ports --------------------------------------------------------
+
+namespace {
+CdrInPort* in_of(rtmc_inport* p) { return reinterpret_cast<CdrInPort*>(p); }
+CdrOutPort* out_of(rtmc_outport* p) { return reinterpret_cast<CdrOutPort*>(p); }
+}  // namespace
+
+rtmc_status rtmc_component_add_inport(rtmc_component* c, const char* name,
+                                      const char* data_type,
+                                      rtmc_inport** out) {
+  return guarded("rtmc_component_add_inport", [&]() -> rtmc_status {
+    RTMC_REQUIRE_COMPONENT(c);
+    RTMC_REQUIRE(name != nullptr && name[0] != '\0' && data_type != nullptr &&
+                     data_type[0] != '\0' && out != nullptr,
+                 "name, data_type or out is NULL or empty");
+    *out = nullptr;
+    CdrInPort* port = nullptr;
+    rtmc_status st = comp_of(c)->addDataPort(name, data_type, &port);
+    *out = reinterpret_cast<rtmc_inport*>(port);
+    return st;
+  });
+}
+
+rtmc_status rtmc_component_add_outport(rtmc_component* c, const char* name,
+                                       const char* data_type,
+                                       rtmc_outport** out) {
+  return guarded("rtmc_component_add_outport", [&]() -> rtmc_status {
+    RTMC_REQUIRE_COMPONENT(c);
+    RTMC_REQUIRE(name != nullptr && name[0] != '\0' && data_type != nullptr &&
+                     data_type[0] != '\0' && out != nullptr,
+                 "name, data_type or out is NULL or empty");
+    *out = nullptr;
+    CdrOutPort* port = nullptr;
+    rtmc_status st = comp_of(c)->addDataPort(name, data_type, &port);
+    *out = reinterpret_cast<rtmc_outport*>(port);
+    return st;
+  });
+}
+
+uint32_t rtmc_inport_connector_count(rtmc_inport* p) {
+  return p != nullptr ? in_of(p)->connectorCount() : 0;
+}
+
+uint32_t rtmc_outport_connector_count(rtmc_outport* p) {
+  return p != nullptr ? out_of(p)->connectorCount() : 0;
+}
+
+int rtmc_inport_is_new(rtmc_inport* p) {
+  if (p == nullptr) { return 0; }
+  try {
+    return in_of(p)->isNew() ? 1 : 0;
+  } catch (...) {
+    return 0;
+  }
+}
+
+int rtmc_inport_is_empty(rtmc_inport* p) {
+  if (p == nullptr) { return 0; }
+  try {
+    return in_of(p)->isEmpty() ? 1 : 0;
+  } catch (...) {
+    return 1;
+  }
+}
+
+rtmc_status rtmc_inport_read(rtmc_inport* p, const char* connector_name,
+                             const uint8_t** data, size_t* len,
+                             int* little_endian, int* out_read) {
+  return guarded("rtmc_inport_read", [&]() -> rtmc_status {
+    RTMC_REQUIRE(p != nullptr && out_read != nullptr, "port or out_read is NULL");
+    return in_of(p)->readBytes(connector_name, data, len, little_endian,
+                               out_read);
+  });
+}
+
+rtmc_status rtmc_sink_write(rtmc_sink* sink, const void* data, size_t len) {
+  return guarded("rtmc_sink_write", [&]() -> rtmc_status {
+    RTMC_REQUIRE(sink != nullptr && sink->bytes != nullptr, "sink is NULL");
+    RTMC_REQUIRE(data != nullptr || len == 0, "data is NULL");
+    const auto* b = static_cast<const unsigned char*>(data);
+    sink->bytes->insert(sink->bytes->end(), b, b + len);
+    return RTMC_OK;
+  });
+}
+
+rtmc_status rtmc_outport_write(rtmc_outport* p, rtmc_encode_fn encode,
+                               void* ctx, int* out_ok) {
+  if (out_ok != nullptr) { *out_ok = 0; }
+  return guarded("rtmc_outport_write", [&]() -> rtmc_status {
+    RTMC_REQUIRE(p != nullptr && encode != nullptr, "port or encode is NULL");
+    bool ok = false;
+    rtmc_status st = out_of(p)->writeEncoded(encode, ctx, ok);
+    if (out_ok != nullptr) { *out_ok = ok ? 1 : 0; }
+    return st;
   });
 }
 

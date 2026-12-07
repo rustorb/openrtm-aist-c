@@ -19,13 +19,14 @@ without changing OpenRTM-aist. The design is in rustorb's
 | Part | State |
 | --- | --- |
 | Manager, factories, lifecycle callbacks, `exit`, IOR, execution context rate and activation, logger, string configuration parameters, ABI version | done (rustorb#288) |
-| Data ports (CDR bytes) | next (rustorb#289) |
-| Service ports (DSI / DII bridge) | planned (rustorb#290) |
+| Data ports: InPort / OutPort with CDR bytes, push / pull, `corba_cdr` / `shared_memory`, per-connector byte order, ABI 0.2 | done (rustorb#289) |
+| Service ports (DSI / DII bridge) | next (rustorb#290) |
 
 Tested with OpenRTM-aist 2.1.0 (a40758c) on omniORB 4.3 (CI, Ubuntu 24.04) and,
-locally, on rustorb 0.8.2 (the `-DCORBA=rustorb` build of
+locally, on rustorb (the `-DCORBA=rustorb` build of
 [rustorb/OpenRTM-aist](https://github.com/rustorb/OpenRTM-aist)): the same
-source and the same tests.
+source and the same tests. Pull connectors on rustorb need rustorb after
+0.8.2 (rustorb's classic C++ `Any` took ownership of an inserted `char*`).
 
 ## Building
 
@@ -84,10 +85,11 @@ int main(int argc, char **argv) {
 
 - **Results**: every function returns an `rtmc_status`; `rtmc_last_error()` describes the last failure on the thread. Strings that `librtmc` returns are freed with `rtmc_free`.
 - **Callbacks**: the vtable starts with its `size`, so entries added later read as `NULL` for older callers. A `NULL` lifecycle entry returns `RTC_OK` without calling out. `create` makes the language-side object; `destroy` is called once when the component goes away (after `on_finalize`).
-- **Threads**: callbacks run on OpenRTM's threads (execution context, ORB upcalls), never on one the caller created.
+- **Threads**: callbacks run on OpenRTM's threads (execution context, ORB upcalls), never on one the caller created (except `encode`, which runs inside `rtmc_outport_write`).
 - **Factories**: `Manager::registerFactory` takes a plain function pointer, so `librtmc` has 256 factory slots, each with its own generated creation function.
 - **Configuration**: parameters are bound as strings; the language side converts them. `on_config_update(user, name, value)` reports each new value.
 - **Signals**: `RTMC_INIT_KEEP_HOST_SIGNALS` keeps the host's SIGINT handler (Ruby, .NET); the host then calls `rtmc_manager_terminate()`.
+- **Data ports**: `rtmc_component_add_inport` / `rtmc_component_add_outport(comp, name, "IDL:RTC/TimedLong:1.0", &port)` add a type-erased port whose `dataport.data_type` is the given repository id. Data crosses as CDR bytes (no byte order octet, aligned from offset 0), which the language side converts with its own IDL types. `rtmc_outport_write(port, encode, ctx, &ok)` calls `encode(ctx, little_endian, sink)` once per byte order the connectors use (`serializer.cdr.endian`) and the sample goes to every connector; `rtmc_inport_read(port, connector_name, &data, &len, &little_endian, &read)` returns the next sample's bytes, valid until the next read. `rtmc_inport_is_new` / `is_empty` are those of `InPort<T>`. Connector types, push / pull and buffer policies are OpenRTM's; the in-process `direct` interface type, which needs the C++ type, is not offered.
 - **ABI**: `rtmc_abi_version()` returns `(major << 16) | minor`. A binding accepts the library when the major matches `RTMC_ABI_MAJOR` and the minor is at least the one it was built with. Adding functions or vtable entries raises the minor; anything incompatible raises the major.
 
 ## License

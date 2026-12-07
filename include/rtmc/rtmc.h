@@ -11,8 +11,8 @@
  *   calling thread.
  * - Strings that librtmc returns are allocated by librtmc and must be
  *   released with rtmc_free().
- * - Handles (rtmc_manager, rtmc_component) are owned by the C++ side; the
- *   caller never frees them.
+ * - Handles (rtmc_manager, rtmc_component, rtmc_inport, rtmc_outport) are
+ *   owned by the C++ side; the caller never frees them.
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
@@ -43,7 +43,7 @@ extern "C" {
 /* Incompatible change: MAJOR goes up. New functions or new vtable entries
  * appended at the end: MINOR goes up. */
 #define RTMC_ABI_MAJOR 0
-#define RTMC_ABI_MINOR 1
+#define RTMC_ABI_MINOR 2
 
 /* (major << 16) | minor of the loaded library. A binding accepts the library
  * when the major matches and the minor is at least the one it was built for. */
@@ -96,6 +96,8 @@ enum {
 
 typedef struct rtmc_manager rtmc_manager;
 typedef struct rtmc_component rtmc_component;
+typedef struct rtmc_inport rtmc_inport;   /* since ABI 0.2 */
+typedef struct rtmc_outport rtmc_outport; /* since ABI 0.2 */
 
 /* ------------------------------------------------------------------ */
 /* Component callbacks                                                 */
@@ -288,6 +290,81 @@ RTMC_API rtmc_status rtmc_component_get_parameter(rtmc_component *c,
  * on_state_update). */
 RTMC_API rtmc_status rtmc_component_activate_config_set(rtmc_component *c,
                                                         const char *set_id);
+
+
+/* ------------------------------------------------------------------ */
+/* Data ports (since ABI 0.2)                                          */
+/*                                                                     */
+/* Data crosses the API as CDR bytes: the encapsulation without its    */
+/* byte order octet, aligned from offset 0 (what OpenRTM's connectors  */
+/* carry for marshaling_type "cdr"). The language side converts values */
+/* to and from CDR itself (rustorb's Rustorb::Cdr / Rustorb.Cdr).      */
+/* Connector types, push / pull, subscription types and buffer         */
+/* policies are the C++ ones. A librtmc port does not offer the        */
+/* in-process "direct" interface type, which needs the C++ data type.  */
+/* ------------------------------------------------------------------ */
+
+/* Adds an InPort / OutPort named `name` to the component, as addInPort /
+ * addOutPort in C++ (its properties come from the component's
+ * port.inport.<name>.* / port.outport.<name>.* configuration). `data_type`
+ * is the repository id of the IDL type ("IDL:RTC/TimedLong:1.0"), which
+ * becomes dataport.data_type and must match the peer's. Usually called from
+ * on_initialize. The port lives as long as the component. Fails with
+ * RTMC_BAD_PARAMETER when the component already has a port of that name. */
+RTMC_API rtmc_status rtmc_component_add_inport(rtmc_component *c,
+                                               const char *name,
+                                               const char *data_type,
+                                               rtmc_inport **out);
+RTMC_API rtmc_status rtmc_component_add_outport(rtmc_component *c,
+                                                const char *name,
+                                                const char *data_type,
+                                                rtmc_outport **out);
+
+/* Number of connectors of the port (0 for a NULL port). */
+RTMC_API uint32_t rtmc_inport_connector_count(rtmc_inport *p);
+RTMC_API uint32_t rtmc_outport_connector_count(rtmc_outport *p);
+
+/* InPort<T>::isNew() / isEmpty(): whether the buffer of the first
+ * connector has unread data. 0 for a NULL port; isNew is 0 and isEmpty is
+ * 1 without connectors. As in C++, a pull connector reads 0 / 1. */
+RTMC_API int rtmc_inport_is_new(rtmc_inport *p);
+RTMC_API int rtmc_inport_is_empty(rtmc_inport *p);
+
+/* Reads one sample, as InPort<T>::read(connector_name): from the connector
+ * of that name, or from the first one when connector_name is NULL or "".
+ * *out_read is 1 and *data / *len / *little_endian describe the CDR bytes
+ * when a sample was read; *out_read is 0 (and *data NULL, *len 0) when
+ * there was none (no connector, buffer empty or timed out, pull failed).
+ * The bytes belong to the port and stay valid until the next read of the
+ * same port; read one port from one thread at a time. data, len and
+ * little_endian may be NULL when not wanted; out_read may not. */
+RTMC_API rtmc_status rtmc_inport_read(rtmc_inport *p,
+                                      const char *connector_name,
+                                      const uint8_t **data, size_t *len,
+                                      int *little_endian, int *out_read);
+
+/* Where an encode callback puts the CDR bytes of a sample. */
+typedef struct rtmc_sink rtmc_sink;
+
+/* Appends len bytes to the sample being encoded. */
+RTMC_API rtmc_status rtmc_sink_write(rtmc_sink *sink, const void *data,
+                                     size_t len);
+
+/* Encodes the sample in the given byte order into sink (rtmc_sink_write)
+ * and returns 0, or non-zero to give up the write. */
+typedef int32_t (*rtmc_encode_fn)(void *ctx, int little_endian,
+                                  rtmc_sink *sink);
+
+/* Writes one sample to every connector, as OutPort<T>::write(). encode is
+ * called on the calling thread, once for each byte order the connectors
+ * use (serializer.cdr.endian; usually only little endian), before this
+ * returns, and never when the port has no connector. It must not call
+ * functions of this port. *out_ok (may be NULL) is 1 when every connector
+ * took the sample, 0 when there is no connector or one failed (a connector
+ * whose peer is gone is disconnected, as in C++). Returns
+ * RTMC_BAD_PARAMETER when encode gave up. */
+RTMC_API rtmc_status rtmc_outport_write(rtmc_outport *p, rtmc_encode_fn encode,
+                                        void *ctx, int *out_ok);
 
 #ifdef __cplusplus
 }
