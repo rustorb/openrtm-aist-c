@@ -137,21 +137,30 @@ jobs:
           }
           Write-Host "Installer: $url"
           Invoke-WebRequest -UseBasicParsing $url -OutFile openrtm.msi
-          # What the installer looks for before it installs.
-          $wi = New-Object -ComObject WindowsInstaller.Installer
-          $db = $wi.GetType().InvokeMember("OpenDatabase", "InvokeMethod", $null, $wi, @("$PWD\openrtm.msi", 0))
-          foreach ($q in @("SELECT * FROM LaunchCondition", "SELECT * FROM AppSearch", "SELECT * FROM RegLocator", "SELECT * FROM DrLocator", "SELECT * FROM FileLocator")) {
-            Write-Host "== $q"
-            try {
-              $v = $db.GetType().InvokeMember("OpenView", "InvokeMethod", $null, $db, @($q))
-              $v.GetType().InvokeMember("Execute", "InvokeMethod", $null, $v, $null) | Out-Null
-              while ($r = $v.GetType().InvokeMember("Fetch", "InvokeMethod", $null, $v, $null)) {
-                $n = $r.GetType().InvokeMember("FieldCount", "GetProperty", $null, $r, $null)
-                $f = 1..$n | ForEach-Object { $r.GetType().InvokeMember("StringData", "GetProperty", $null, $r, @($_)) }
-                Write-Host ($f -join " | ")
-              }
-            } catch { Write-Host "  (none)" }
-          }
+          # What the installer looks for before it installs (msilib is in
+          # Python 3.12, installed above).
+          $q = @'
+import msilib, sys
+db = msilib.OpenDatabase(sys.argv[1], msilib.MSIDBOPEN_READONLY)
+for t in ("LaunchCondition", "AppSearch", "RegLocator", "DrLocator", "Signature", "CustomAction"):
+    print("==", t)
+    try:
+        v = db.OpenView("SELECT * FROM `%s`" % t)
+        v.Execute(None)
+    except Exception as e:
+        print("  ", e); continue
+    while True:
+        r = v.Fetch()
+        if r is None: break
+        n = r.GetFieldCount()
+        out = []
+        for i in range(1, n + 1):
+            try: out.append(r.GetString(i))
+            except Exception: out.append(str(r.GetInteger(i)))
+        print(" | ".join(out))
+'@
+          $q | Out-File -Encoding utf8 msiq.py
+          & "C:\Program Files\Python312\python.exe" msiq.py "$PWD\openrtm.msi"
           $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList '/i', 'openrtm.msi', '/qn', '/norestart', '/l*v', 'msi.log'
           if ($p.ExitCode -ne 0) {
             # The log is localized (Japanese): show the lines that are not
