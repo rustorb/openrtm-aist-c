@@ -1387,6 +1387,14 @@ rtmc_status rtmc_manager_register_factory(rtmc_manager* m,
     }
     RTMC_REQUIRE(!prof.getProperty("implementation_id").empty(),
                  "profile has no implementation_id");
+    // OpenRTM builds "<category>.<type_name>.config_file" keys from these;
+    // 2.1.0 recurses forever on a key with an empty segment.
+    if (prof.getProperty("type_name").empty()) {
+      prof.setProperty("type_name", prof.getProperty("implementation_id"));
+    }
+    if (prof.getProperty("category").empty()) {
+      prof.setProperty("category", "Generic");
+    }
 
     rtmc_component_vtable copy{};
     std::memcpy(&copy, vt,

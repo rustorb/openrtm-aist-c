@@ -24,16 +24,22 @@ without changing OpenRTM-aist. The design is in rustorb's
 | Ruby gem, .NET package | done (rustorb#291, rustorb#292) |
 | Interop across processes: Ruby and .NET RTCs with OpenRTM-aist (C++) and OpenRTM-aist-Python RTCs, rtshell | done (rustorb#293, [`interop/`](#interop)) |
 
-Builds with OpenRTM-aist 2.0 (the openrtm.org packages, 2.0.2) and 2.1.
-With 2.0, two features of OpenRTM-aist 2.0 itself do not work, and the tests
-leave them out there: big endian data port connections (an OutPort's push
-connector sends little endian whatever the profile says) and pull over
-`shared_memory` (servants stay active and the ORB's shutdown waits for
-ever). The Release workflow ([`release.yml`](.github/workflows/release.yml))
-builds librtmc for the openrtm.org packages of 2.0 on Ubuntu (tested) and
+Builds with the released OpenRTM-aist (2.0.2, and 2.1.0, the current
+openrtm.org packages) and with its current master. CMake tells them apart by
+a feature test (whether `OutPortBase::init` is virtual), since master also
+calls itself 2.1.0. Two features of the releases themselves do not work, and
+the tests leave them out there: big endian data port connections (an
+OutPort's push connector sends little endian whatever the profile says) and
+pull over `shared_memory` (servants stay active and the ORB's shutdown waits
+for ever). The releases also need the manager's CORBA servant
+(`manager.corba_servant: NO` makes `Manager::shutdown` fail). librtmc fills
+in a missing `type_name` (the `implementation_id`) and `category`
+(`Generic`): 2.1.0 recurses until the stack overflows on an empty one. The
+Release workflow ([`release.yml`](.github/workflows/release.yml)) builds
+librtmc for the openrtm.org packages on Ubuntu 22.04 / 24.04 (tested) and
 Windows (Visual Studio 2022, x64).
 
-Tested with OpenRTM-aist 2.1.0 (a40758c) on omniORB 4.3 (CI, Ubuntu 24.04) and,
+Tested with OpenRTM-aist master (a40758c) on omniORB 4.3 (CI, Ubuntu 24.04) and,
 locally (and in the interop CI), on rustorb (the `-DCORBA=rustorb` build of
 [rustorb/OpenRTM-aist](https://github.com/rustorb/OpenRTM-aist)): the same
 source and the same tests. Pull connectors on rustorb need rustorb after

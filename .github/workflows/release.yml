@@ -1,9 +1,9 @@
 name: Release
 
-# Prebuilt librtmc for the OpenRTM-aist 2.0 packages of openrtm.org (on
-# omniORB): Ubuntu (the openrtm2-dev package of openrtm.org's apt
-# repository) and Windows (the OpenRTM-aist 2.0 installer, Visual Studio
-# 2022, x64).
+# Prebuilt librtmc for the OpenRTM-aist packages of openrtm.org
+# (OPENRTM_PACKAGE_VERSION, on omniORB): Ubuntu (the openrtm2-dev package of
+# openrtm.org's apt repository) and Windows (the OpenRTM-aist installer,
+# Visual Studio 2022, x64).
 #
 # - Push a tag vX.Y.Z (the version of CMakeLists.txt), or publish a GitHub
 #   Release of one: builds, tests on Ubuntu, and attaches the archives and
@@ -28,7 +28,7 @@ permissions:
 
 env:
   # The OpenRTM-aist of openrtm.org's packages the archives are for.
-  OPENRTM_PACKAGE_VERSION: "2.0.2"
+  OPENRTM_PACKAGE_VERSION: "2.1.0"
 
 jobs:
   version:
@@ -57,7 +57,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install OpenRTM-aist 2.0 (openrtm.org's apt repository)
+      - name: Install OpenRTM-aist (openrtm.org's apt repository)
         run: |
           code=$(. /etc/os-release && echo "$VERSION_CODENAME")
           sudo mkdir -p /etc/apt/keyrings
@@ -67,11 +67,16 @@ jobs:
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             openrtm2-dev openrtm2-idl libomniorb4-dev omniidl omniorb-idl uuid-dev cmake g++
-          dpkg -s openrtm2-dev | grep '^Version'
+          got=$(dpkg-query -W -f='${Version}' openrtm2-dev)
+          echo "openrtm2-dev $got"
+          case "$got" in
+            "$OPENRTM_PACKAGE_VERSION"|"$OPENRTM_PACKAGE_VERSION"-*) ;;
+            *) echo "::error::openrtm2-dev is $got, OPENRTM_PACKAGE_VERSION is $OPENRTM_PACKAGE_VERSION"; exit 1 ;;
+          esac
 
       - name: Build and test librtmc
         run: |
-          cfg=$(find /usr -name OpenRTMConfig.cmake -path '*openrtm-2.0*' | head -n1)
+          cfg=$(dpkg -L openrtm2-dev | grep '/OpenRTMConfig.cmake$' | head -n1)
           echo "OpenRTMConfig.cmake: $cfg"
           cmake -B build -DOpenRTM_DIR="$(dirname "$cfg")" -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_INSTALL_PREFIX=/usr/local
@@ -101,20 +106,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install OpenRTM-aist 2.0 (openrtm.org's installer)
+      - name: Install OpenRTM-aist (openrtm.org's installer)
         shell: pwsh
         run: |
           $base = "https://openrtm.org/pub/Windows/OpenRTM-aist/"
           Write-Host (Invoke-WebRequest -UseBasicParsing $base).Links.href
           $msi = "OpenRTM-aist-$env:OPENRTM_PACKAGE_VERSION-RELEASE_x86_64.msi"
           $url = $null
-          foreach ($dir in @("$env:OPENRTM_PACKAGE_VERSION/", "2.0/", "")) {
+          $minor = ($env:OPENRTM_PACKAGE_VERSION -split '\.')[0..1] -join '.'
+          foreach ($dir in @("$minor/", "$env:OPENRTM_PACKAGE_VERSION/", "")) {
             try {
               Invoke-WebRequest -UseBasicParsing -Method Head "$base$dir$msi" | Out-Null
               $url = "$base$dir$msi"; break
             } catch { }
           }
-          if (-not $url) { throw "no $msi under $base" }
+          if (-not $url) {
+            Write-Host (Invoke-WebRequest -UseBasicParsing "$base$minor/").Links.href
+            throw "no $msi under $base"
+          }
           Write-Host "Installer: $url"
           Invoke-WebRequest -UseBasicParsing $url -OutFile openrtm.msi
           $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList '/i', 'openrtm.msi', '/qn', '/norestart', '/l*v', 'msi.log'
