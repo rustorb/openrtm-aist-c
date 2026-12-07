@@ -21,10 +21,11 @@ without changing OpenRTM-aist. The design is in rustorb's
 | Manager, factories, lifecycle callbacks, `exit`, IOR, execution context rate and activation, logger, string configuration parameters, ABI version | done (rustorb#288) |
 | Data ports: InPort / OutPort with CDR bytes, push / pull, `corba_cdr` / `shared_memory`, per-connector byte order, ABI 0.2 | done (rustorb#289) |
 | Service ports: CorbaPort with provided interfaces (DSI) and required ones (DII), values as anys in CDR, user / system exceptions, oneway, ABI 0.3 | done (rustorb#290) |
-| Ruby gem, .NET package | next (rustorb#291, rustorb#292) |
+| Ruby gem, .NET package | done (rustorb#291, rustorb#292) |
+| Interop across processes: Ruby and .NET RTCs with OpenRTM-aist (C++) and OpenRTM-aist-Python RTCs, rtshell | done (rustorb#293, [`interop/`](#interop)) |
 
 Tested with OpenRTM-aist 2.1.0 (a40758c) on omniORB 4.3 (CI, Ubuntu 24.04) and,
-locally, on rustorb (the `-DCORBA=rustorb` build of
+locally (and in the interop CI), on rustorb (the `-DCORBA=rustorb` build of
 [rustorb/OpenRTM-aist](https://github.com/rustorb/OpenRTM-aist)): the same
 source and the same tests. Pull connectors on rustorb need rustorb after
 0.8.2 (rustorb's classic C++ `Any` took ownership of an inserted `char*`).
@@ -46,6 +47,23 @@ cmake --install build --prefix <where>
 This builds `librtmc.so` (only the `rtmc_*` functions are exported), installs
 `include/rtmc/rtmc.h` and a CMake package (`find_package(rtmc)`,
 target `rtmc::rtmc`).
+
+## Interop
+
+[`interop/run.py`](interop/run.py) runs the examples of the Ruby gem
+([openrtm-aist-ruby](https://github.com/rustorb/openrtm-aist-ruby)) and the
+.NET package ([openrtm-aist-dotnet](https://github.com/rustorb/openrtm-aist-dotnet))
+across processes with the same examples of OpenRTM-aist (C++) and
+OpenRTM-aist-Python, in every pair of languages and both ways:
+ConsoleIn / ConsoleOut and SeqOut / SeqIn (data ports), MyServiceProvider /
+MyServiceConsumer (service port). Then rtshell (`rtls`, `rtcat`, `rtconf`
+with a parameter change, `rtcon`, `rtact`, `rtdeact`, `rtdis`, `rtexit`)
+drives Ruby and .NET ConsoleIn / ConsoleOut. The workflow
+[`interop.yml`](.github/workflows/interop.yml) runs it with OpenRTM-aist
+(under librtmc and the C++ RTCs) built on omniORB and on rustorb; it shows
+how to build everything (OpenRTM-aist with `-DEXAMPLES_ENABLE=ON`, librtmc,
+the gem, the .NET examples, and `interop/prepare-python.sh` for
+OpenRTM-aist-Python and rtshell, which run on rustorb's Python mapping).
 
 ## The API in short
 

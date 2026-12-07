@@ -603,6 +603,14 @@ int main(void) {
   const char *v = peer_port_property("CService0", "provide", "port.port_type");
   CHECK(v != NULL && strcmp(v, "CorbaPort") == 0);
 
+  char id[128];
+  /* ---- C++ consumer -> C provider while the provider's component is
+   * inactive: its reference carries the repository id, so the consumer's
+   * _narrow need not ask the (deactivated) provider ---- */
+  CHECK(peer_connect("CxxService0", "use", "CService0", "provide", NULL, id,
+                     sizeof id) == 0);
+  CHECK(peer_disconnect("CxxService0", "use", id) == 0);
+
   activate(c0);
   activate(c1);
   CHECK(svc_peer_activate("CxxService0") == 0);
@@ -614,7 +622,6 @@ int main(void) {
         RTMC_BAD_STATE);
   CHECK(r == NULL);
 
-  char id[128];
   /* ---- C++ consumer -> C provider (DSI) ---- */
   CHECK(peer_connect("CxxService0", "use", "CService0", "provide", NULL, id,
                      sizeof id) == 0);

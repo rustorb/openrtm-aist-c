@@ -1,0 +1,161 @@
+name: Interop
+
+# RTCs in Ruby (openrtm-aist-ruby) and .NET (openrtm-aist-dotnet) on
+# librtmc, across processes with RTCs of OpenRTM-aist (C++) and
+# OpenRTM-aist-Python, and rtshell against them (interop/run.py), with
+# OpenRTM-aist (under librtmc and the C++ RTCs) built on omniORB and on
+# rustorb.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # OpenRTM-aist (C++) on omniORB.
+  OPENRTM_REF: a40758c0c3aa2c7c859ec98e87899edcf4a584f7
+  # rustorb's fork of OpenRTM-aist that builds with -DCORBA=rustorb.
+  OPENRTM_RUSTORB_REPO: rustorb/OpenRTM-aist
+  OPENRTM_RUSTORB_REF: a9d114c6aa2ff822b7c103efb5b7bcbb122fcf05
+  # rustorb: C++ (classic mapping) for the rustorb build of OpenRTM-aist,
+  # Python (OpenRTM-aist-Python and rtshell run on it), and the Ruby and
+  # .NET runtimes with Rustorb::Cdr / Rustorb.Cdr (not released yet).
+  RUSTORB_REF: 1779519019972f1f5aa69bae4e4fefe3b7acd467
+  # (not RUSTORB_IDL: the .NET build takes that as the rustorb-idl command)
+  RUSTORB_IDL_PACKAGES: rustorb-idl==0.9.0 idl_parser==0.6.2
+  # The bindings under test.
+  RUBY_REF: 46f4529a74b6e2593e34cb1de8d230dc054497a9
+  DOTNET_REF: 0e548729e1cf1e9db9a70355c4a42c99848ea2f1
+  DOTNET_NOLOGO: "1"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+
+jobs:
+  interop:
+    name: Linux, OpenRTM-aist on ${{ matrix.orb }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        orb: [omniORB, rustorb]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install omniORB (and omniNames, for both)
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            libomniorb4-dev omniidl omniorb-idl omniorb-nameserver uuid-dev cmake g++ git
+
+      - name: Install rustorb-idl
+        run: pip install $RUSTORB_IDL_PACKAGES
+
+      - uses: actions/checkout@v4
+        with:
+          repository: rustorb/rustorb
+          ref: ${{ env.RUSTORB_REF }}
+          path: deps/rustorb
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: deps/rustorb
+
+      - name: Build rustorb (C ABI, Python module)
+        run: |
+          cargo build --release --locked -p rustorb-ffi --manifest-path deps/rustorb/Cargo.toml
+          PYO3_BUILD_EXTENSION_MODULE=1 cargo build --release --locked -p rustorb-python \
+            --manifest-path deps/rustorb/Cargo.toml
+          echo "RUSTORB_FFI_LIBRARY=$PWD/deps/rustorb/target/release/librustorb_ffi.so" >> "$GITHUB_ENV"
+
+      - name: Install rustorb's C++ package
+        if: matrix.orb == 'rustorb'
+        run: |
+          cmake -S deps/rustorb/cpp -B build-rustorb -DRUSTORB_BUILD_TESTS=OFF \
+            -DRUSTORB_FFI_LIBRARY="$PWD/deps/rustorb/target/release/librustorb_ffi.a" \
+            -DCMAKE_INSTALL_PREFIX=/opt/rustorb
+          sudo cmake --install build-rustorb
+
+      - name: Cache OpenRTM-aist
+        id: cache-openrtm
+        uses: actions/cache@v4
+        with:
+          path: /opt/openrtm
+          key: openrtm-examples-${{ runner.os }}-ubuntu-24.04-${{ matrix.orb }}-${{ matrix.orb == 'rustorb' && format('{0}-{1}', env.OPENRTM_RUSTORB_REF, env.RUSTORB_REF) || env.OPENRTM_REF }}-${{ hashFiles('ci/build-openrtm.sh') }}-v1
+
+      - name: Build OpenRTM-aist with its examples
+        if: steps.cache-openrtm.outputs.cache-hit != 'true'
+        run: |
+          sudo mkdir -p /opt/openrtm
+          sudo chown "$USER" /opt/openrtm
+          if [ "${{ matrix.orb }}" = rustorb ]; then
+            OPENRTM_REPO=$OPENRTM_RUSTORB_REPO ci/build-openrtm.sh "$OPENRTM_RUSTORB_REF" /opt/openrtm \
+              -DEXAMPLES_ENABLE=ON -DCORBA=rustorb -DORB_ROOT=/opt/rustorb \
+              -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          else
+            ci/build-openrtm.sh "$OPENRTM_REF" /opt/openrtm -DEXAMPLES_ENABLE=ON
+          fi
+
+      - name: Build librtmc
+        run: |
+          cmake -B build -DOpenRTM_DIR="$(dirname "$(find /opt/openrtm -name OpenRTMConfig.cmake | head -n1)")" \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRTMC_BUILD_TESTS=OFF -DRTMC_BUILD_EXAMPLES=OFF \
+            -DCMAKE_INSTALL_PREFIX=/opt/rtmc
+          cmake --build build -j"$(nproc)"
+          sudo cmake --install build
+          echo "RTMC_DIR=/opt/rtmc" >> "$GITHUB_ENV"
+          echo "OPENRTM_DIR=/opt/openrtm" >> "$GITHUB_ENV"
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: rustorb/openrtm-aist-ruby
+          ref: ${{ env.RUBY_REF }}
+          path: deps/openrtm-aist-ruby
+
+      - name: Build the Ruby gem (and rustorb's Ruby mapping)
+        run: |
+          gem install bigdecimal rake
+          (cd deps/rustorb/ruby && rake compile)
+          echo "RUBYLIB=$PWD/deps/rustorb/ruby/lib" >> "$GITHUB_ENV"
+          cd deps/openrtm-aist-ruby && rake compile
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: rustorb/openrtm-aist-dotnet
+          ref: ${{ env.DOTNET_REF }}
+          path: deps/openrtm-aist-dotnet
+
+      - name: Build the .NET package and examples
+        run: dotnet build -c Release deps/openrtm-aist-dotnet/OpenRTM.Aist.sln
+        env:
+          RustorbDir: ${{ github.workspace }}/deps/rustorb
+
+      - name: Prepare OpenRTM-aist-Python and rtshell (on rustorb)
+        run: interop/prepare-python.sh deps/rustorb out/py
+
+      - name: Interop
+        run: |
+          python3 interop/run.py --out out/run \
+            --cxx-examples /opt/openrtm/share/openrtm-2.1/components/c++/examples \
+            --python-openrtm out/py/OpenRTM-aist-Python --python-path "$(cat out/py/python-path)" \
+            --rtshell-path "$(cat out/py/rtshell-path)" \
+            --ruby deps/openrtm-aist-ruby --dotnet deps/openrtm-aist-dotnet
+
+      - name: Upload the logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: interop-logs-${{ matrix.orb }}
+          path: out/run/logs
