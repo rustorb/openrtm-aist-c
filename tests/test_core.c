@@ -82,6 +82,23 @@ static int32_t tc_on_initialize(void *user) {
   if (rtmc_component_bind_parameter(t->handle, "gain", "0.5") != RTMC_OK) {
     return RTMC_RTC_ERROR_CODE;
   }
+  /* OpenRTM keeps pointers to the name and the default: librtmc must copy
+   * them, as a binding's strings may not outlive the call. */
+  {
+    char name[16], def[16];
+    snprintf(name, sizeof name, "offset");
+    snprintf(def, sizeof def, "0");
+    if (rtmc_component_bind_parameter(t->handle, name, def) != RTMC_OK) {
+      return RTMC_RTC_ERROR_CODE;
+    }
+    snprintf(name, sizeof name, "scale");
+    snprintf(def, sizeof def, "9");
+    if (rtmc_component_bind_parameter(t->handle, name, def) != RTMC_OK) {
+      return RTMC_RTC_ERROR_CODE;
+    }
+    memset(name, 'x', sizeof name - 1);
+    memset(def, 'y', sizeof def - 1);
+  }
   /* binding the same name again is refused */
   if (rtmc_component_bind_parameter(t->handle, "gain", "0.5") !=
       RTMC_BAD_PARAMETER) {
@@ -151,6 +168,7 @@ static const char *const k_profile[] = {
     "language", "C",
     "lang_type", "compile",
     "conf.default.gain", "1.5",
+    "conf.default.offset", "4",
     "conf.alt.gain", "2.5",
     NULL};
 
@@ -297,6 +315,13 @@ int main(void) {
   CHECK(value != NULL && strcmp(value, "1.5") == 0);
   rtmc_free(value);
   CHECK(atomic_load(&tc->gain_seen) >= 1 && strcmp(tc->last_gain, "1.5") == 0);
+  /* bound from strings the binding overwrote afterwards */
+  CHECK_OK(rtmc_component_get_parameter(comp, "offset", &value));
+  CHECK(value != NULL && strcmp(value, "4") == 0);
+  rtmc_free(value);
+  CHECK_OK(rtmc_component_get_parameter(comp, "scale", &value));
+  CHECK(value != NULL && strcmp(value, "9") == 0);
+  rtmc_free(value);
   CHECK(rtmc_component_get_parameter(comp, "nope", &value) == RTMC_NOT_FOUND);
   CHECK(rtmc_component_activate_config_set(comp, "nope") == RTMC_NOT_FOUND);
 
