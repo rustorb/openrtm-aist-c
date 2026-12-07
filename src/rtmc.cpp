@@ -820,6 +820,64 @@ class ParamListener : public RTC::ConfigurationParamListener {
   Component* m_comp;
 };
 
+// The stringified IOR ior with the repository id (type_id) repo_id, when
+// its type_id is empty; false (and out unchanged) otherwise. An IOR is
+// "IOR:" and the hex digits of a CDR encapsulation: the byte order octet,
+// the type_id (string), then the profiles, which only need to stay 4-byte
+// aligned (their own data are encapsulations).
+bool ior_with_type_id(const char* ior, const std::string& repo_id,
+                      std::string& out) {
+  if (ior == nullptr || std::strncmp(ior, "IOR:", 4) != 0) { return false; }
+  const char* hex = ior + 4;
+  const std::size_t digits = std::strlen(hex);
+  if (digits % 2 != 0) { return false; }
+  std::vector<uint8_t> in(digits / 2);
+  auto nibble = [](char c) -> int {
+    if (c >= '0' && c <= '9') { return c - '0'; }
+    if (c >= 'a' && c <= 'f') { return c - 'a' + 10; }
+    if (c >= 'A' && c <= 'F') { return c - 'A' + 10; }
+    return -1;
+  };
+  for (std::size_t i = 0; i < in.size(); ++i) {
+    const int hi = nibble(hex[2 * i]);
+    const int lo = nibble(hex[2 * i + 1]);
+    if (hi < 0 || lo < 0) { return false; }
+    in[i] = static_cast<uint8_t>(hi << 4 | lo);
+  }
+  if (in.size() < 8 || in[0] > 1) { return false; }
+  const bool little = in[0] == 1;
+  auto get_ulong = [&](std::size_t at) {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; ++i) {
+      v |= static_cast<uint32_t>(in[at + i]) << (little ? 8 * i : 24 - 8 * i);
+    }
+    return v;
+  };
+  const uint32_t len = get_ulong(4);  // with the terminating NUL
+  if (len > 1 || 8 + static_cast<std::size_t>(len) > in.size()) { return false; }
+  const std::size_t rest = (8 + len + 3) & ~static_cast<std::size_t>(3);
+  if (rest > in.size()) { return false; }
+
+  std::vector<uint8_t> b(in.begin(), in.begin() + 4);  // byte order, padding
+  const uint32_t n = static_cast<uint32_t>(repo_id.size() + 1);
+  for (int i = 0; i < 4; ++i) {
+    b.push_back(static_cast<uint8_t>(n >> (little ? 8 * i : 24 - 8 * i)));
+  }
+  b.insert(b.end(), repo_id.begin(), repo_id.end());
+  b.push_back(0);
+  while (b.size() % 4 != 0) { b.push_back(0); }
+  b.insert(b.end(), in.begin() + static_cast<std::ptrdiff_t>(rest), in.end());
+
+  static const char digit[] = "0123456789abcdef";
+  out = "IOR:";
+  out.reserve(4 + 2 * b.size());
+  for (uint8_t v : b) {
+    out.push_back(digit[v >> 4]);
+    out.push_back(digit[v & 15]);
+  }
+  return true;
+}
+
 // A CorbaPort that knows its component (rtmc_corbaport).
 class BridgePort : public RTC::CorbaPort {
  public:
@@ -827,8 +885,47 @@ class BridgePort : public RTC::CorbaPort {
       : RTC::CorbaPort(name), m_owner(owner) {}
   Component* owner() const { return m_owner; }
 
+  // A provider registered with CorbaPort::registerProvider, of the
+  // interface with repository id repo_id.
+  void addProvider(const std::string& type, const std::string& instance,
+                   const std::string& repo_id) {
+    m_providers.emplace_back("." + type + "." + instance, repo_id);
+  }
+
+ protected:
+  // The references of the providers go into the connector profile with
+  // their repository id. Some ORBs make the reference of a DSI servant
+  // (which CorbaPort makes while the servant is active, then deactivates
+  // it until the component is activated) with an empty type_id; a
+  // consumer's _narrow then asks the provider (_is_a), which does not
+  // answer while it is deactivated, and the connection fails.
+  RTC::ReturnCode_t publishInterfaces(
+      RTC::ConnectorProfile& connector_profile) override {
+    RTC::ReturnCode_t rc = RTC::CorbaPort::publishInterfaces(connector_profile);
+    if (rc != RTC::RTC_OK) { return rc; }
+    SDOPackage::NVList& props = connector_profile.properties;
+    for (CORBA::ULong i = 0; i < props.length(); ++i) {
+      const std::string name(props[i].name);
+      for (const auto& p : m_providers) {
+        if (name.size() < p.first.size() ||
+            name.compare(name.size() - p.first.size(), p.first.size(), p.first) != 0) {
+          continue;
+        }
+        const char* ior = nullptr;
+        std::string fixed;
+        if ((props[i].value >>= ior) && ior_with_type_id(ior, p.second, fixed)) {
+          props[i].value <<= fixed.c_str();
+        }
+        break;
+      }
+    }
+    return RTC::RTC_OK;
+  }
+
  private:
   Component* m_owner;
+  // (".<type>.<instance>", repository id)
+  std::vector<std::pair<std::string, std::string>> m_providers;
 };
 
 class Component : public RTC::DataFlowComponentBase {
@@ -990,6 +1087,7 @@ class Component : public RTC::DataFlowComponentBase {
                   std::string("CorbaPort::registerProvider failed for ") +
                       type + "." + instance + " (name already used?)");
     }
+    port->addProvider(type, instance, iface->repo_id);
     return RTMC_OK;
   }
 
