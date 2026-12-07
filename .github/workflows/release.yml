@@ -137,6 +137,21 @@ jobs:
           }
           Write-Host "Installer: $url"
           Invoke-WebRequest -UseBasicParsing $url -OutFile openrtm.msi
+          # What the installer looks for before it installs.
+          $wi = New-Object -ComObject WindowsInstaller.Installer
+          $db = $wi.GetType().InvokeMember("OpenDatabase", "InvokeMethod", $null, $wi, @("$PWD\openrtm.msi", 0))
+          foreach ($q in @("SELECT * FROM LaunchCondition", "SELECT * FROM AppSearch", "SELECT * FROM RegLocator", "SELECT * FROM DrLocator", "SELECT * FROM FileLocator")) {
+            Write-Host "== $q"
+            try {
+              $v = $db.GetType().InvokeMember("OpenView", "InvokeMethod", $null, $db, @($q))
+              $v.GetType().InvokeMember("Execute", "InvokeMethod", $null, $v, $null) | Out-Null
+              while ($r = $v.GetType().InvokeMember("Fetch", "InvokeMethod", $null, $v, $null)) {
+                $n = $r.GetType().InvokeMember("FieldCount", "GetProperty", $null, $r, $null)
+                $f = 1..$n | ForEach-Object { $r.GetType().InvokeMember("StringData", "GetProperty", $null, $r, @($_)) }
+                Write-Host ($f -join " | ")
+              }
+            } catch { Write-Host "  (none)" }
+          }
           $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList '/i', 'openrtm.msi', '/qn', '/norestart', '/l*v', 'msi.log'
           if ($p.ExitCode -ne 0) {
             # The log is localized (Japanese): show the lines that are not
