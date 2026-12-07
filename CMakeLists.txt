@@ -32,13 +32,13 @@ target_include_directories(rtmc
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
-  PRIVATE ${OPENRTM_INCLUDE_DIRS})
+  PRIVATE ${OPENRTM_INCLUDE_DIRS} ${COIL_INCLUDE_DIR})
 # OPENRTM_CFLAGS carries the ORB's definitions (-D__x86__ ... for omniORB).
 target_compile_options(rtmc PRIVATE ${OPENRTM_CFLAGS})
 # OutPortBase::init became virtual after the 2.1.0 release (so the version
 # does not tell): try it.
 include(CheckCXXSourceCompiles)
-set(CMAKE_REQUIRED_INCLUDES ${OPENRTM_INCLUDE_DIRS})
+set(CMAKE_REQUIRED_INCLUDES ${OPENRTM_INCLUDE_DIRS} ${COIL_INCLUDE_DIR})
 set(CMAKE_REQUIRED_FLAGS "${CMAKE_CXX17_STANDARD_COMPILE_OPTION}")
 string(REPLACE ";" " " _rtmc_cflags "${OPENRTM_CFLAGS}")
 set(CMAKE_REQUIRED_DEFINITIONS ${_rtmc_cflags})

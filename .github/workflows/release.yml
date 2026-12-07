@@ -142,14 +142,16 @@ jobs:
             Get-Content msi.log | Where-Object { $_ -notmatch '^Property\(' } | Select-Object -Last 250
             throw "msiexec: $($p.ExitCode)"
           }
-          $cfg = Get-ChildItem -Recurse -Filter OpenRTMConfig.cmake "C:\Program Files\OpenRTM-aist" | Select-Object -First 1
-          if (-not $cfg) { throw "no OpenRTMConfig.cmake" }
-          Write-Host "OpenRTMConfig.cmake: $($cfg.FullName)"
-          Get-Content $cfg.FullName | Select-String -Pattern 'OPENRTM_DIR|OMNIORB_DIR|ENV|set\(' | ForEach-Object { $_.Line }
-          "OPENRTM_CMAKE_DIR=$($cfg.DirectoryName)" | Out-File -Append $env:GITHUB_ENV
+          # The installer sets OpenRTM_DIR (to <root>\cmake, whose config sets
+          # the root and the compiler for the one under bin\vcNN) for the
+          # machine; this job does not see it yet.
+          $m = [Environment]::GetEnvironmentVariables("Machine")
+          $dir = $m["OpenRTM_DIR"]
+          if (-not $dir -or -not (Test-Path (Join-Path $dir OpenRTMConfig.cmake))) { throw "no OpenRTM_DIR: $dir" }
+          Write-Host "OpenRTM_DIR: $dir"
+          "OPENRTM_CMAKE_DIR=$dir" | Out-File -Append $env:GITHUB_ENV
           # OpenRTMConfig.cmake reads the variables the installer set for the
           # machine (RTM_ROOT, OMNI_ROOT, ...), which this job does not see yet.
-          $m = [Environment]::GetEnvironmentVariables("Machine")
           foreach ($k in $m.Keys) {
             if ($k -match '^(RTM|OMNI|OPENRTM)') {
               Write-Host "$k=$($m[$k])"
