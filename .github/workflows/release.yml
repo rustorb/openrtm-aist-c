@@ -145,6 +145,7 @@ jobs:
           $cfg = Get-ChildItem -Recurse -Filter OpenRTMConfig.cmake "C:\Program Files\OpenRTM-aist" | Select-Object -First 1
           if (-not $cfg) { throw "no OpenRTMConfig.cmake" }
           Write-Host "OpenRTMConfig.cmake: $($cfg.FullName)"
+          Get-Content $cfg.FullName | Select-String -Pattern 'OPENRTM_DIR|OMNIORB_DIR|ENV|set\(' | ForEach-Object { $_.Line }
           "OPENRTM_CMAKE_DIR=$($cfg.DirectoryName)" | Out-File -Append $env:GITHUB_ENV
           # OpenRTMConfig.cmake reads the variables the installer set for the
           # machine (RTM_ROOT, OMNI_ROOT, ...), which this job does not see yet.
