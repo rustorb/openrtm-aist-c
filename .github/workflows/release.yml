@@ -139,7 +139,8 @@ jobs:
           Invoke-WebRequest -UseBasicParsing $url -OutFile openrtm.msi
           # What the installer looks for before it installs (msilib is in
           # Python 3.12, installed above).
-          & "C:\Program Files\Python312\python.exe" ci/msi-tables.py "$PWD\openrtm.msi"
+          $py312 = Join-Path (Get-ItemProperty 'HKLM:\SOFTWARE\Python\PythonCore\3.12\InstallPath').'(default)' python.exe
+          & $py312 ci/msi-tables.py "$PWD\openrtm.msi"
           $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList '/i', 'openrtm.msi', '/qn', '/norestart', '/l*v', 'msi.log'
           if ($p.ExitCode -ne 0) {
             # The log is localized (Japanese): show the lines that are not
