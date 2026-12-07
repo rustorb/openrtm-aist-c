@@ -904,10 +904,20 @@ class Component : public RTC::DataFlowComponentBase {
           new ParamListener(this), true);
       m_listenerAdded = true;
     }
+    // ConfigAdmin keeps the name and default pointers it is given (not
+    // copies), so they must live as long as the component: the caller's
+    // strings may be gone after this call.
     m_values.emplace_back();
     std::string& var = m_values.back();
-    if (!bindParameter(name, var, def, &locked_string_to)) {
+    m_names.emplace_back(name);
+    m_names.emplace_back(def);
+    const std::string& def_copy = m_names.back();
+    const std::string& name_copy = *std::prev(m_names.end(), 2);
+    if (!bindParameter(name_copy.c_str(), var, def_copy.c_str(),
+                       &locked_string_to)) {
       m_values.pop_back();
+      m_names.pop_back();
+      m_names.pop_back();
       return fail(RTMC_BAD_PARAMETER,
                   std::string("cannot bind parameter: ") + name);
     }
@@ -1010,6 +1020,7 @@ class Component : public RTC::DataFlowComponentBase {
   void* m_user{nullptr};
   std::mutex m_bindMutex;
   std::list<std::string> m_values;  // stable addresses for bindParameter
+  std::list<std::string> m_names;   // names and defaults ConfigAdmin points to
   std::map<std::string, std::string*> m_params;
   bool m_listenerAdded{false};
   // Data ports: deleted with the component, after RTObject_impl::finalize
