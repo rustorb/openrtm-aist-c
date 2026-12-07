@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # OpenRTM-aist (C++) that librtmc is built and tested against.
+  OPENRTM_REF: a40758c0c3aa2c7c859ec98e87899edcf4a584f7
+
+jobs:
+  linux-omniorb:
+    name: Linux, OpenRTM-aist on omniORB
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install omniORB
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            libomniorb4-dev omniidl omniorb-idl uuid-dev cmake g++ git
+
+      - name: Cache OpenRTM-aist
+        id: cache-openrtm
+        uses: actions/cache@v4
+        with:
+          path: /opt/openrtm
+          key: openrtm-${{ runner.os }}-ubuntu-24.04-omniorb-${{ env.OPENRTM_REF }}-v1
+
+      - name: Build OpenRTM-aist
+        if: steps.cache-openrtm.outputs.cache-hit != 'true'
+        run: sudo ci/build-openrtm.sh "$OPENRTM_REF" /opt/openrtm
+
+      - name: Build librtmc
+        run: |
+          cmake -B build -DOpenRTM_DIR="$(dirname "$(find /opt/openrtm -name OpenRTMConfig.cmake | head -n1)")" -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake --build build -j"$(nproc)"
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+        env:
+          LD_LIBRARY_PATH: /opt/openrtm/lib
+
+      - name: Test with AddressSanitizer
+        run: |
+          cmake -B build-asan -DOpenRTM_DIR="$(dirname "$(find /opt/openrtm -name OpenRTMConfig.cmake | head -n1)")" -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS=-fsanitize=address,undefined -DCMAKE_CXX_FLAGS=-fsanitize=address,undefined \
+            -DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=address,undefined -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined
+          cmake --build build-asan -j"$(nproc)"
+          ctest --test-dir build-asan --output-on-failure
+        env:
+          LD_LIBRARY_PATH: /opt/openrtm/lib
+          # OpenRTM and omniORB keep process-lifetime singletons.
+          ASAN_OPTIONS: detect_leaks=0
