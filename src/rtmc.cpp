@@ -270,13 +270,21 @@ class CdrOutPort : public RTC::OutPortBase {
     addProperty("dataport.marshaling_types", "cdr");
   }
 
-  void init(coil::Properties& prop) override {
+  // Takes "direct" out of the interface types in prop (the properties
+  // OutPortBase::init gets).
+  static void withoutDirect(coil::Properties& prop) {
     without_direct(prop, "provider_types",
                    RTC::OutPortProviderFactory::instance().getIdentifiers());
     without_direct(prop, "consumer_types",
                    RTC::InPortConsumerFactory::instance().getIdentifiers());
+  }
+
+#if defined(RTMC_OUTPORT_INIT_VIRTUAL)
+  void init(coil::Properties& prop) override {
+    withoutDirect(prop);
     RTC::OutPortBase::init(prop);
   }
+#endif
 
   // OutPortBase::write(): there is no C++ value to write.
   bool write() override { return false; }
@@ -1048,6 +1056,14 @@ class Component : public RTC::DataFlowComponentBase {
     if constexpr (std::is_base_of<RTC::InPortBase, Port>::value) {
       added = addInPort(name, *port);
     } else {
+#if !defined(RTMC_OUTPORT_INIT_VIRTUAL)
+      // OpenRTM-aist 2.0: OutPortBase::init is not virtual, so the
+      // properties addOutPort gives it (port.outport.<name>, merged with
+      // port.outport.dataport) lose "direct" here first.
+      CdrOutPort::withoutDirect(m_properties.getNode("port.outport.dataport"));
+      CdrOutPort::withoutDirect(
+          m_properties.getNode(std::string("port.outport.") + name));
+#endif
       added = addOutPort(name, *port);
     }
     if (!added) {

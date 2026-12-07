@@ -1,0 +1,177 @@
+name: Release
+
+# Prebuilt librtmc for the OpenRTM-aist 2.0 packages of openrtm.org (on
+# omniORB): Ubuntu (the openrtm2-dev package of openrtm.org's apt
+# repository) and Windows (the OpenRTM-aist 2.0 installer, Visual Studio
+# 2022, x64).
+#
+# - Push a tag vX.Y.Z (the version of CMakeLists.txt), or publish a GitHub
+#   Release of one: builds, tests on Ubuntu, and attaches the archives and
+#   SHA256SUMS to the Release vX.Y.Z (a draft, made if there is none).
+# - Run workflow, or a pull request that changes the build: only builds;
+#   the archives stay on the run.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - CMakeLists.txt
+      - "src/**"
+      - "include/**"
+      - "tests/**"
+
+permissions:
+  contents: read
+
+env:
+  # The OpenRTM-aist of openrtm.org's packages the archives are for.
+  OPENRTM_PACKAGE_VERSION: "2.0.2"
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        name: The version of CMakeLists.txt (and of the tag)
+        run: |
+          version=$(sed -n 's/^project(librtmc VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME, but CMakeLists.txt has $version"
+            exit 1
+          fi
+
+  ubuntu:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install OpenRTM-aist 2.0 (openrtm.org's apt repository)
+        run: |
+          code=$(. /etc/os-release && echo "$VERSION_CODENAME")
+          sudo mkdir -p /etc/apt/keyrings
+          sudo wget -q http://openrtm.org/pub/openrtm-keyring.gpg -O /etc/apt/keyrings/openrtm-keyring.gpg
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/openrtm-keyring.gpg] http://openrtm.org/pub/Linux/ubuntu/ $code main" \
+            | sudo tee /etc/apt/sources.list.d/openrtm.list
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            openrtm2-dev openrtm2-idl libomniorb4-dev omniidl omniorb-idl uuid-dev cmake g++
+          dpkg -s openrtm2-dev | grep '^Version'
+
+      - name: Build and test librtmc
+        run: |
+          cfg=$(find /usr -name OpenRTMConfig.cmake -path '*openrtm-2.0*' | head -n1)
+          echo "OpenRTMConfig.cmake: $cfg"
+          cmake -B build -DOpenRTM_DIR="$(dirname "$cfg")" -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_INSTALL_PREFIX=/usr/local
+          cmake --build build -j"$(nproc)"
+          ctest --test-dir build --output-on-failure
+
+      - name: Archive
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          name="librtmc-$VERSION-openrtm$OPENRTM_PACKAGE_VERSION-${{ matrix.os }}-x86_64"
+          DESTDIR="$PWD/stage" cmake --install build
+          mkdir -p "dist/$name"
+          cp -r stage/usr/local/. "dist/$name/"
+          cp LICENSE README.md "dist/$name/"
+          tar -C dist -czf "$name.tar.gz" "$name"
+          echo "ARCHIVE=$name.tar.gz" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: librtmc-${{ matrix.os }}
+          path: ${{ env.ARCHIVE }}
+
+  windows:
+    needs: version
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install OpenRTM-aist 2.0 (openrtm.org's installer)
+        shell: pwsh
+        run: |
+          $base = "https://openrtm.org/pub/Windows/OpenRTM-aist/"
+          Write-Host (Invoke-WebRequest -UseBasicParsing $base).Links.href
+          $msi = "OpenRTM-aist-$env:OPENRTM_PACKAGE_VERSION-RELEASE_x86_64.msi"
+          $url = $null
+          foreach ($dir in @("$env:OPENRTM_PACKAGE_VERSION/", "2.0/", "")) {
+            try {
+              Invoke-WebRequest -UseBasicParsing -Method Head "$base$dir$msi" | Out-Null
+              $url = "$base$dir$msi"; break
+            } catch { }
+          }
+          if (-not $url) { throw "no $msi under $base" }
+          Write-Host "Installer: $url"
+          Invoke-WebRequest -UseBasicParsing $url -OutFile openrtm.msi
+          $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList '/i', 'openrtm.msi', '/qn', '/norestart', '/l*v', 'msi.log'
+          if ($p.ExitCode -ne 0) { Get-Content msi.log -Tail 50; throw "msiexec: $($p.ExitCode)" }
+          $cfg = Get-ChildItem -Recurse -Filter OpenRTMConfig.cmake "C:\Program Files\OpenRTM-aist" | Select-Object -First 1
+          if (-not $cfg) { throw "no OpenRTMConfig.cmake" }
+          Write-Host "OpenRTMConfig.cmake: $($cfg.FullName)"
+          "OPENRTM_CMAKE_DIR=$($cfg.DirectoryName)" | Out-File -Append $env:GITHUB_ENV
+
+      - name: Build librtmc
+        shell: pwsh
+        run: |
+          cmake -B build -G "Visual Studio 17 2022" -A x64 -DOpenRTM_DIR="$env:OPENRTM_CMAKE_DIR" `
+            -DRTMC_BUILD_TESTS=OFF -DCMAKE_INSTALL_PREFIX="$PWD/stage"
+          cmake --build build --config RelWithDebInfo
+          cmake --install build --config RelWithDebInfo
+
+      - name: Archive
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          $name = "librtmc-$env:VERSION-openrtm$env:OPENRTM_PACKAGE_VERSION-windows-x64-vc17"
+          New-Item -ItemType Directory "dist/$name" | Out-Null
+          Copy-Item -Recurse stage/* "dist/$name/"
+          Copy-Item LICENSE, README.md "dist/$name/"
+          Compress-Archive -Path "dist/$name" -DestinationPath "$name.zip"
+          "ARCHIVE=$name.zip" | Out-File -Append $env:GITHUB_ENV
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: librtmc-windows
+          path: ${{ env.ARCHIVE }}
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [version, ubuntu, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: librtmc-*
+          path: dist
+          merge-multiple: true
+      - name: Attach to the Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --draft --title "librtmc $TAG" \
+              --notes "Prebuilt librtmc for OpenRTM-aist $OPENRTM_PACKAGE_VERSION (openrtm.org packages, omniORB)."
+          fi
+          gh release upload "$TAG" --clobber ./*

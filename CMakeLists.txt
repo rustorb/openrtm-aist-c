@@ -30,6 +30,10 @@ target_include_directories(rtmc
   PRIVATE ${OPENRTM_INCLUDE_DIRS})
 # OPENRTM_CFLAGS carries the ORB's definitions (-D__x86__ ... for omniORB).
 target_compile_options(rtmc PRIVATE ${OPENRTM_CFLAGS})
+# OutPortBase::init is virtual from OpenRTM-aist 2.1 on.
+if(OPENRTM_VERSION VERSION_GREATER_EQUAL 2.1)
+  target_compile_definitions(rtmc PRIVATE RTMC_OUTPORT_INIT_VIRTUAL=1)
+endif()
 target_link_directories(rtmc PRIVATE ${OPENRTM_LIBRARY_DIRS})
 target_link_libraries(rtmc PRIVATE ${OPENRTM_LIBRARIES})
 set_target_properties(rtmc PROPERTIES

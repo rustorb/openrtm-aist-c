@@ -250,7 +250,7 @@ int main(void) {
 
   const char *argv[] = {"test_core",
                         "-o", "naming.enable:NO",
-                        "-o", "manager.corba_servant:NO",
+                        "-o", "manager.corba_servant:" RTMC_TEST_CORBA_SERVANT,
                         "-o", "manager.shutdown_on_nortcs:NO",
                         "-o", "manager.shutdown_auto:NO",
                         "-o", "logger.enable:NO",
