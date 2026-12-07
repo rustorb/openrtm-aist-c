@@ -127,7 +127,12 @@ jobs:
           Write-Host "Installer: $url"
           Invoke-WebRequest -UseBasicParsing $url -OutFile openrtm.msi
           $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList '/i', 'openrtm.msi', '/qn', '/norestart', '/l*v', 'msi.log'
-          if ($p.ExitCode -ne 0) { Get-Content msi.log -Tail 50; throw "msiexec: $($p.ExitCode)" }
+          if ($p.ExitCode -ne 0) {
+            # The action that failed, and what led to it.
+            Select-String -Path msi.log -Pattern 'Return value 3' -Context 40,2 | ForEach-Object { $_.Context.PreContext; $_.Line; $_.Context.PostContext }
+            Select-String -Path msi.log -Pattern 'CustomAction|Error \d{4}\.|error' | Select-Object -First 40 | ForEach-Object { $_.Line }
+            throw "msiexec: $($p.ExitCode)"
+          }
           $cfg = Get-ChildItem -Recurse -Filter OpenRTMConfig.cmake "C:\Program Files\OpenRTM-aist" | Select-Object -First 1
           if (-not $cfg) { throw "no OpenRTMConfig.cmake" }
           Write-Host "OpenRTMConfig.cmake: $($cfg.FullName)"
