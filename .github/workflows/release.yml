@@ -128,9 +128,9 @@ jobs:
           Invoke-WebRequest -UseBasicParsing $url -OutFile openrtm.msi
           $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList '/i', 'openrtm.msi', '/qn', '/norestart', '/l*v', 'msi.log'
           if ($p.ExitCode -ne 0) {
-            # The action that failed, and what led to it.
-            Select-String -Path msi.log -Pattern 'Return value 3' -Context 40,2 | ForEach-Object { $_.Context.PreContext; $_.Line; $_.Context.PostContext }
-            Select-String -Path msi.log -Pattern 'CustomAction|Error \d{4}\.|error' | Select-Object -First 40 | ForEach-Object { $_.Line }
+            # The log is localized (Japanese): show the lines that are not
+            # property dumps, up to the end.
+            Get-Content msi.log | Where-Object { $_ -notmatch '^Property\(' } | Select-Object -Last 250
             throw "msiexec: $($p.ExitCode)"
           }
           $cfg = Get-ChildItem -Recurse -Filter OpenRTMConfig.cmake "C:\Program Files\OpenRTM-aist" | Select-Object -First 1
