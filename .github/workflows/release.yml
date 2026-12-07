@@ -139,28 +139,7 @@ jobs:
           Invoke-WebRequest -UseBasicParsing $url -OutFile openrtm.msi
           # What the installer looks for before it installs (msilib is in
           # Python 3.12, installed above).
-          $q = @'
-import msilib, sys
-db = msilib.OpenDatabase(sys.argv[1], msilib.MSIDBOPEN_READONLY)
-for t in ("LaunchCondition", "AppSearch", "RegLocator", "DrLocator", "Signature", "CustomAction"):
-    print("==", t)
-    try:
-        v = db.OpenView("SELECT * FROM `%s`" % t)
-        v.Execute(None)
-    except Exception as e:
-        print("  ", e); continue
-    while True:
-        r = v.Fetch()
-        if r is None: break
-        n = r.GetFieldCount()
-        out = []
-        for i in range(1, n + 1):
-            try: out.append(r.GetString(i))
-            except Exception: out.append(str(r.GetInteger(i)))
-        print(" | ".join(out))
-'@
-          $q | Out-File -Encoding utf8 msiq.py
-          & "C:\Program Files\Python312\python.exe" msiq.py "$PWD\openrtm.msi"
+          & "C:\Program Files\Python312\python.exe" ci/msi-tables.py "$PWD\openrtm.msi"
           $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList '/i', 'openrtm.msi', '/qn', '/norestart', '/l*v', 'msi.log'
           if ($p.ExitCode -ne 0) {
             # The log is localized (Japanese): show the lines that are not
