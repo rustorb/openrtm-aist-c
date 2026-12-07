@@ -25,7 +25,8 @@ env:
   # Python (OpenRTM-aist-Python and rtshell run on it), and the Ruby and
   # .NET runtimes with Rustorb::Cdr / Rustorb.Cdr (not released yet).
   RUSTORB_REF: 1779519019972f1f5aa69bae4e4fefe3b7acd467
-  RUSTORB_IDL: rustorb-idl==0.9.0 idl_parser==0.6.2
+  # (not RUSTORB_IDL: the .NET build takes that as the rustorb-idl command)
+  RUSTORB_IDL_PACKAGES: rustorb-idl==0.9.0 idl_parser==0.6.2
   # The bindings under test.
   RUBY_REF: 46f4529a74b6e2593e34cb1de8d230dc054497a9
   DOTNET_REF: 0e548729e1cf1e9db9a70355c4a42c99848ea2f1
@@ -50,7 +51,7 @@ jobs:
             libomniorb4-dev omniidl omniorb-idl omniorb-nameserver uuid-dev cmake g++ git
 
       - name: Install rustorb-idl
-        run: pip install $RUSTORB_IDL
+        run: pip install $RUSTORB_IDL_PACKAGES
 
       - uses: actions/checkout@v4
         with:
