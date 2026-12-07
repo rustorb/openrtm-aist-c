@@ -48,6 +48,20 @@ bool append_default_value(const uint8_t* tc, std::size_t len, bool little,
                           std::vector<uint8_t>& out, Info& info,
                           std::string& error);
 
+// What change_exception_id does to the repository id at the start of an
+// exception's value.
+enum class IdChange { keep, drop, add };
+
+// The CDR of an any (a TypeCode, then a value, from offset 0) whose
+// TypeCode is an exception's, with the repository id at the start of the
+// value dropped or added, the members realigned. Values of the types any,
+// TypeCode and value types are refused. For any other TypeCode `changed`
+// stays false and `out` is untouched. False, with `error`, for bytes that
+// cannot be read.
+bool change_exception_id(const uint8_t* any, std::size_t len, bool little,
+                         IdChange id, std::vector<uint8_t>& out, bool& changed,
+                         std::string& error);
+
 }  // namespace tc
 }  // namespace rtmc
 

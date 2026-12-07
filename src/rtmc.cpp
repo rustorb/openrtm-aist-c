@@ -352,21 +352,98 @@ bool host_little_endian() {
   return first == 1;
 }
 
-bool any_from_cdr(const uint8_t* data, std::size_t len, bool little,
-                  CORBA::Any& out) {
+bool stream_to_any(const uint8_t* data, std::size_t len, bool little,
+                   CORBA::Any& out) {
   RTC::CORBA_CdrMemoryStream s;
   s.setEndian(little);
   s.writeCdrData(data, static_cast<unsigned long>(len));
   return s.deserializeCDR(out);
 }
 
-bool any_to_cdr(const CORBA::Any& a, bool little, std::vector<uint8_t>& out) {
+bool any_to_stream(const CORBA::Any& a, bool little, std::vector<uint8_t>& out) {
   RTC::CORBA_CdrMemoryStream s;
   s.setEndian(little);
   if (!s.serializeCDR(a)) { return false; }
   out.resize(s.getCdrDataLength());
   if (!out.empty()) {
     s.readCdrData(out.data(), static_cast<unsigned long>(out.size()));
+  }
+  return true;
+}
+
+// Whether the ORB's any CDR starts an exception's value with its repository
+// id, as the value of an exception is marshaled in a reply (omniORB 4.3,
+// rustorb), or leaves it out (omniORB 4.2). librtmc's any CDR always has
+// it. Found by reading an exception with no members and its id, and
+// writing it back.
+bool orb_exception_value_has_id() {
+  static const bool has_id = [] {
+    const std::string id = "IDL:rtmc/Probe:1.0";
+    std::vector<uint8_t> b;
+    auto ulong = [&b](uint32_t v) {
+      while (b.size() % 4 != 0) { b.push_back(0); }
+      for (int i = 0; i < 4; ++i) { b.push_back(static_cast<uint8_t>(v >> (8 * i))); }
+    };
+    auto str = [&](const std::string& v) {
+      ulong(static_cast<uint32_t>(v.size() + 1));
+      b.insert(b.end(), v.begin(), v.end());
+      b.push_back(0);
+    };
+    // The TypeCode's encapsulation (aligned from its own start)...
+    b.push_back(1);  // little endian
+    str(id);
+    str("Probe");
+    ulong(0);  // no members
+    std::vector<uint8_t> encap;
+    encap.swap(b);
+    // ...inside the TypeCode.
+    ulong(rtmc::tc::tk_except);
+    ulong(static_cast<uint32_t>(encap.size()));
+    b.insert(b.end(), encap.begin(), encap.end());
+    const std::size_t tc_len = b.size();
+    str(id);
+    CORBA::Any a;
+    std::vector<uint8_t> back;
+    try {
+      if (!stream_to_any(b.data(), b.size(), true, a) ||
+          !any_to_stream(a, true, back)) {
+        return true;
+      }
+    } catch (...) {
+      return true;
+    }
+    return back.size() != tc_len;
+  }();
+  return has_id;
+}
+
+bool any_from_cdr(const uint8_t* data, std::size_t len, bool little,
+                  CORBA::Any& out) {
+  if (!orb_exception_value_has_id()) {
+    std::vector<uint8_t> fixed;
+    bool changed = false;
+    std::string error;
+    if (!rtmc::tc::change_exception_id(data, len, little, rtmc::tc::IdChange::drop,
+                                       fixed, changed, error)) {
+      return false;
+    }
+    if (changed) { return stream_to_any(fixed.data(), fixed.size(), little, out); }
+  }
+  return stream_to_any(data, len, little, out);
+}
+
+bool any_to_cdr(const CORBA::Any& a, bool little, std::vector<uint8_t>& out) {
+  if (!any_to_stream(a, little, out)) { return false; }
+  if (!orb_exception_value_has_id()) {
+    std::vector<uint8_t> fixed;
+    bool changed = false;
+    std::string error;
+    if (!rtmc::tc::change_exception_id(out.data(), out.size(), little,
+                                       rtmc::tc::IdChange::add, fixed, changed,
+                                       error)) {
+      return false;
+    }
+    if (changed) { out.swap(fixed); }
   }
   return true;
 }

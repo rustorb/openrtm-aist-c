@@ -62,6 +62,11 @@ if(NOT WIN32)
   target_link_libraries(test_service PRIVATE pthread m)
 endif()
 add_test(NAME service COMMAND test_service)
+
+# The CDR helpers alone, without OpenRTM.
+add_executable(test_typecode test_typecode.cpp ../src/typecode_default.cpp)
+target_include_directories(test_typecode PRIVATE ../src)
+add_test(NAME typecode COMMAND test_typecode)
 set_tests_properties(service PROPERTIES TIMEOUT 180)
 
 # Released OpenRTM-aist (2.0.x, 2.1.0) is told apart from current master by
