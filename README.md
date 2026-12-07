@@ -22,6 +22,11 @@ without changing OpenRTM-aist. The design is in rustorb's
 | Data ports (CDR bytes) | next (rustorb#289) |
 | Service ports (DSI / DII bridge) | planned (rustorb#290) |
 
+Tested with OpenRTM-aist 2.1.0 (a40758c) on omniORB 4.3 (CI, Ubuntu 24.04) and,
+locally, on rustorb 0.8.2 (the `-DCORBA=rustorb` build of
+[rustorb/OpenRTM-aist](https://github.com/rustorb/OpenRTM-aist)): the same
+source and the same tests.
+
 ## Building
 
 Install OpenRTM-aist 2.x first (packages, or `ci/build-openrtm.sh <commit> <prefix>`
