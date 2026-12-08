@@ -194,7 +194,8 @@ RTMC_API rtmc_status rtmc_manager_get_config(rtmc_manager *m, const char *key,
 
 /* Registers a component type. `profile` is a NULL-terminated array of
  * key/value strings ("implementation_id", "MyComp", "type_name", ...,
- * NULL); "implementation_id" is required. The vtable and the
+ * NULL); "implementation_id" is required; "type_name" defaults to it and
+ * "category" to "Generic". The vtable and the
  * strings are copied. factory_user is passed to vt->create. */
 RTMC_API rtmc_status rtmc_manager_register_factory(
     rtmc_manager *m, const char *const *profile,

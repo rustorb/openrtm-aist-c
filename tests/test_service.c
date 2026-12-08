@@ -563,7 +563,7 @@ int main(void) {
   CHECK((rtmc_abi_version() & 0xffffu) >= 3);
   const char *argv[] = {"test_service",
                         "-o", "naming.enable:NO",
-                        "-o", "manager.corba_servant:NO",
+                        "-o", "manager.corba_servant:" RTMC_TEST_CORBA_SERVANT,
                         "-o", "manager.shutdown_on_nortcs:NO",
                         "-o", "manager.shutdown_auto:NO",
                         "-o", "logger.enable:NO",

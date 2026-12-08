@@ -252,6 +252,20 @@ static void exercise(data_comp *d, const setting *s) {
   }
 }
 
+/* Big endian connectors need OpenRTM-aist 2.1: in 2.0, an OutPort's push
+ * connector is little endian whatever the profile says (OutPortBase
+ * gives createConnector's connector its own m_littleEndian, always true),
+ * while the InPort reads the profile's byte order (C++ to C++ as well). */
+#ifndef RTMC_TEST_BIG_ENDIAN
+#define RTMC_TEST_BIG_ENDIAN 1
+#endif
+/* Pull over shared_memory with OpenRTM-aist 2.0.2 leaves servants active
+ * after their connectors are gone (omniORB: "a servant has been deleted
+ * that is still activated"), and the ORB's shutdown then waits for ever. */
+#ifndef RTMC_TEST_PULL_SHARED_MEMORY
+#define RTMC_TEST_PULL_SHARED_MEMORY 1
+#endif
+
 static const setting k_settings[] = {
     {"push corba_cdr little", "push", "corba_cdr", "little"},
     {"push corba_cdr big", "push", "corba_cdr", "big"},
@@ -280,7 +294,7 @@ int main(void) {
   CHECK((rtmc_abi_version() & 0xffffu) >= 2);
   const char *argv[] = {"test_dataport",
                         "-o", "naming.enable:NO",
-                        "-o", "manager.corba_servant:NO",
+                        "-o", "manager.corba_servant:" RTMC_TEST_CORBA_SERVANT,
                         "-o", "manager.shutdown_on_nortcs:NO",
                         "-o", "manager.shutdown_auto:NO",
                         "-o", "logger.enable:NO",
@@ -344,6 +358,15 @@ int main(void) {
 
   /* ---- each connection setting, both directions ---- */
   for (size_t i = 0; i < sizeof k_settings / sizeof k_settings[0]; ++i) {
+#if !RTMC_TEST_BIG_ENDIAN
+    if (strcmp(k_settings[i].endian, "big") == 0) { continue; }
+#endif
+#if !RTMC_TEST_PULL_SHARED_MEMORY
+    if (strcmp(k_settings[i].dataflow, "pull") == 0 &&
+        strcmp(k_settings[i].interface, "shared_memory") == 0) {
+      continue;
+    }
+#endif
     exercise(d, &k_settings[i]);
   }
 
@@ -358,6 +381,7 @@ int main(void) {
   }
 
   /* ---- fan-out: one encoding per byte order ---- */
+#if RTMC_TEST_BIG_ENDIAN
   {
     const char *little[] = {"dataport.dataflow_type", "push",
                             "dataport.interface_type", "corba_cdr",
@@ -397,6 +421,7 @@ int main(void) {
     CHECK(peer_disconnect("CData0", "out", id0) == 0);
     CHECK(peer_disconnect("CData0", "out", id2) == 0);
   }
+#endif
 
   /* ---- fan-in: read by connector name ---- */
   {

@@ -62,4 +62,24 @@ if(NOT WIN32)
   target_link_libraries(test_service PRIVATE pthread m)
 endif()
 add_test(NAME service COMMAND test_service)
+
+# The CDR helpers alone, without OpenRTM.
+add_executable(test_typecode test_typecode.cpp ../src/typecode_default.cpp)
+target_include_directories(test_typecode PRIVATE ../src)
+add_test(NAME typecode COMMAND test_typecode)
 set_tests_properties(service PROPERTIES TIMEOUT 180)
+
+# Released OpenRTM-aist (2.0.x, 2.1.0) is told apart from current master by
+# the OutPortBase::init feature test in the top-level CMakeLists.txt. On a
+# release the tests keep the manager's CORBA servant (Manager::shutdown
+# fails without it) and skip big-endian push connectors and pull over
+# shared memory, which do not work there.
+if(RTMC_OUTPORT_INIT_VIRTUAL)
+  set(RTMC_TEST_CORBA_SERVANT NO)
+else()
+  set(RTMC_TEST_CORBA_SERVANT YES)
+  target_compile_definitions(test_dataport PRIVATE RTMC_TEST_BIG_ENDIAN=0 RTMC_TEST_PULL_SHARED_MEMORY=0)
+endif()
+foreach(t test_core test_dataport test_service)
+  target_compile_definitions(${t} PRIVATE RTMC_TEST_CORBA_SERVANT="${RTMC_TEST_CORBA_SERVANT}")
+endforeach()

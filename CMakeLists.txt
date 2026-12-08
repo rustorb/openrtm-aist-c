@@ -16,7 +16,12 @@ endif()
 
 option(RTMC_BUILD_TESTS "Build the C unit tests" ON)
 
-find_package(OpenRTM 2 REQUIRED)
+# No version in find_package: the Windows installer's OpenRTMConfig.cmake
+# has no version file.
+find_package(OpenRTM REQUIRED)
+if(OPENRTM_VERSION AND OPENRTM_VERSION VERSION_LESS 2)
+  message(FATAL_ERROR "librtmc needs OpenRTM-aist 2.x, found ${OPENRTM_VERSION}")
+endif()
 message(STATUS "librtmc: OpenRTM-aist ${OPENRTM_VERSION} on ${OPENRTM_ORB}")
 
 add_library(rtmc SHARED src/rtmc.cpp src/typecode_default.cpp)
@@ -27,9 +32,32 @@ target_include_directories(rtmc
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
-  PRIVATE ${OPENRTM_INCLUDE_DIRS})
+  PRIVATE ${OPENRTM_INCLUDE_DIRS} ${COIL_INCLUDE_DIR})
 # OPENRTM_CFLAGS carries the ORB's definitions (-D__x86__ ... for omniORB).
 target_compile_options(rtmc PRIVATE ${OPENRTM_CFLAGS})
+# OutPortBase::init became virtual after the 2.1.0 release (so the version
+# does not tell): try it.
+include(CheckCXXSourceCompiles)
+set(CMAKE_REQUIRED_INCLUDES ${OPENRTM_INCLUDE_DIRS} ${COIL_INCLUDE_DIR})
+set(CMAKE_REQUIRED_FLAGS "${CMAKE_CXX17_STANDARD_COMPILE_OPTION}")
+string(REPLACE ";" " " _rtmc_cflags "${OPENRTM_CFLAGS}")
+set(CMAKE_REQUIRED_DEFINITIONS ${_rtmc_cflags})
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)  # compile only
+check_cxx_source_compiles("
+#include <rtm/OutPortBase.h>
+struct P : RTC::OutPortBase {
+  P() : RTC::OutPortBase(\"p\", \"t\") {}
+  void init(coil::Properties& p) override { RTC::OutPortBase::init(p); }
+  bool write() override { return false; }
+};
+int main() { return 0; }" RTMC_OUTPORT_INIT_VIRTUAL)
+unset(CMAKE_REQUIRED_INCLUDES)
+unset(CMAKE_REQUIRED_FLAGS)
+unset(CMAKE_REQUIRED_DEFINITIONS)
+unset(CMAKE_TRY_COMPILE_TARGET_TYPE)
+if(RTMC_OUTPORT_INIT_VIRTUAL)
+  target_compile_definitions(rtmc PRIVATE RTMC_OUTPORT_INIT_VIRTUAL=1)
+endif()
 target_link_directories(rtmc PRIVATE ${OPENRTM_LIBRARY_DIRS})
 target_link_libraries(rtmc PRIVATE ${OPENRTM_LIBRARIES})
 set_target_properties(rtmc PROPERTIES

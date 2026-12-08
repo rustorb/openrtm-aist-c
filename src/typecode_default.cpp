@@ -39,6 +39,27 @@ class Generator {
     }
   }
 
+  // Where the TypeCode at the start of the buffer ends, and its kind.
+  std::size_t scan(Info& info) {
+    Ctx top{0, m_little};
+    return typecode(0, top, 0, false, &info);
+  }
+
+  // Copies the value after the TypeCode (which ends at tc_end and is
+  // already in the output) into the output, realigned, dropping or adding
+  // the repository id at the start of an exception's value.
+  void copy(std::size_t tc_end, IdChange id) {
+    Ctx top{0, m_little};
+    m_copy = true;
+    m_src = tc_end;
+    m_id = id;
+    typecode(0, top, 0, true, nullptr);
+    if (m_src != m_len) {
+      throw Error("trailing bytes after the value (" +
+                  std::to_string(m_len - m_src) + ")");
+    }
+  }
+
  private:
   // ---- reading the TypeCode ----
 
@@ -84,6 +105,31 @@ class Generator {
 
   // ---- writing the value ----
 
+  // A value of n bytes: zero, or copied from the source.
+  uint64_t val(std::size_t n) {
+    uint64_t v = m_copy ? read_uint(m_src, n, m_vctx) : 0;
+    put(v, n);
+    return v;
+  }
+  // n bytes as they are, unaligned (the contents of strings and the like).
+  void raw(std::size_t n) {
+    if (m_src + n > m_len || m_src + n < m_src) { throw Error("value is truncated"); }
+    m_out.insert(m_out.end(), m_buf + m_src, m_buf + m_src + n);
+    m_src += n;
+  }
+  // A count, then that many bytes.
+  void counted() {
+    raw(static_cast<std::size_t>(val(4)));
+  }
+  void put_string(const std::string& s) {
+    put(s.size() + 1, 4);
+    for (char ch : s) { put(static_cast<uint8_t>(ch), 1); }
+    put(0, 1);
+  }
+  void no_copy(const char* what) {
+    if (m_copy) { throw Error(std::string(what) + " is not supported here"); }
+  }
+
   void put(uint64_t v, std::size_t n) {
     while (m_out.size() % n != 0) { m_out.push_back(0); }
     for (std::size_t i = 0; i < n; ++i) {
@@ -107,49 +153,56 @@ class Generator {
       case tk_null: case tk_void:
         return pos;
       case tk_short: case tk_ushort:
-        if (write) { put(0, 2); }
+        if (write) { val(2); }
         return pos;
       case tk_long: case tk_ulong: case tk_float:
-        if (write) { put(0, 4); }
+        if (write) { val(4); }
         return pos;
       case tk_double: case tk_longlong: case tk_ulonglong:
-        if (write) { put(0, 8); }
+        if (write) { val(8); }
         return pos;
       case tk_longdouble:
-        if (write) { put(0, 8); put(0, 8); }
+        if (write) { val(8); val(8); }
         return pos;
       case tk_boolean: case tk_char: case tk_octet:
-        if (write) { put(0, 1); }
+        if (write) { val(1); }
         return pos;
       case tk_wchar:
         // GIOP 1.2: an octet length, then the bytes (UTF-16, a 0 BOM-less).
-        if (write) { put(2, 1); put(0, 1); put(0, 1); }
+        if (write) {
+          if (m_copy) { raw(static_cast<std::size_t>(val(1))); }
+          else { put(2, 1); put(0, 1); put(0, 1); }
+        }
         return pos;
       case tk_any:
         // An any holding tk_null.
-        if (write) { put(tk_null, 4); }
+        if (write) { no_copy("an any"); put(tk_null, 4); }
         return pos;
       case tk_TypeCode:
-        if (write) { put(tk_null, 4); }
+        if (write) { no_copy("a TypeCode"); put(tk_null, 4); }
         return pos;
       case tk_Principal:
-        if (write) { put(0, 4); }
+        if (write) { if (m_copy) { counted(); } else { put(0, 4); } }
         return pos;
       case tk_string:
         ulong(pos, c);  // bound
-        if (write) { put(1, 4); put(0, 1); }
+        if (write) { if (m_copy) { counted(); } else { put(1, 4); put(0, 1); } }
         return pos;
       case tk_wstring:
         ulong(pos, c);  // bound
-        if (write) { put(0, 4); }  // GIOP 1.2: length in octets, no NUL
+        // GIOP 1.2: length in octets, no NUL
+        if (write) { if (m_copy) { counted(); } else { put(0, 4); } }
         return pos;
       case tk_fixed: {
         uint32_t digits = static_cast<uint32_t>(read_uint(pos, 2, c));
         read_uint(pos, 2, c);  // scale
         if (digits > 31) { throw Error("bad fixed digits in TypeCode"); }
         if (write) {
-          for (uint32_t i = 0; i < digits / 2; ++i) { put(0, 1); }
-          put(0x0c, 1);  // zero, positive
+          if (m_copy) { raw(digits / 2 + 1); }
+          else {
+            for (uint32_t i = 0; i < digits / 2; ++i) { put(0, 1); }
+            put(0x0c, 1);  // zero, positive
+          }
         }
         return pos;
       }
@@ -183,11 +236,23 @@ class Generator {
         if (info != nullptr) { info->has_objref = true; }
         if (write) {
           if (kind == tk_native) { throw Error("tk_native has no value"); }
-          if (kind == tk_abstract_interface) {
-            put(1, 1);  // the object reference branch
+          if (m_copy) {
+            if (kind == tk_abstract_interface && val(1) != 1) {
+              no_copy("a value in an abstract interface");
+            }
+            counted();  // type_id
+            uint64_t profiles = val(4);
+            for (uint64_t i = 0; i < profiles; ++i) {
+              val(4);     // tag
+              counted();  // profile data
+            }
+          } else {
+            if (kind == tk_abstract_interface) {
+              put(1, 1);  // the object reference branch
+            }
+            put(1, 4); put(0, 1);  // nil IOR: type_id ""
+            put(0, 4);             // no profiles
           }
-          put(1, 4); put(0, 1);  // nil IOR: type_id ""
-          put(0, 4);             // no profiles
         }
         break;
       case tk_struct: case tk_except: {
@@ -195,9 +260,15 @@ class Generator {
         skip_string(p, e);
         if (write && kind == tk_except) {
           // An exception's value starts with its repository id.
-          put(id.size() + 1, 4);
-          for (char ch : id) { put(static_cast<uint8_t>(ch), 1); }
-          put(0, 1);
+          if (!m_copy || m_id == IdChange::add) {
+            put_string(id);
+          } else if (m_id == IdChange::drop) {
+            uint32_t n = static_cast<uint32_t>(read_uint(m_src, 4, m_vctx));
+            if (m_src + n > m_len || m_src + n < m_src) { throw Error("value is truncated"); }
+            m_src += n;
+          } else {
+            counted();
+          }
         }
         uint32_t n = ulong(p, e);
         for (uint32_t i = 0; i < n; ++i) {
@@ -216,24 +287,40 @@ class Generator {
         int32_t default_index = static_cast<int32_t>(ulong(p, e));
         uint32_t n = ulong(p, e);
         std::size_t size = disc_size(disc.resolved_kind);
-        bool written = false;
+        struct Member { uint64_t label; bool is_default; std::size_t tc; };
+        std::vector<Member> members;
         for (uint32_t i = 0; i < n; ++i) {
           bool is_default = static_cast<int32_t>(i) == default_index;
           // The label of the default member is an octet 0.
           uint64_t label = read_uint(p, is_default ? 1 : size, e);
           skip_string(p, e);
-          bool take = write && !written && (!is_default || i + 1 == n);
-          if (take) {
-            put(is_default ? 0 : label, size);
-          }
+          members.push_back(Member{label, is_default, p});
           Info sub;
-          p = typecode(p, e, depth + 1, take, &sub);
-          if (take) { written = true; }
+          p = typecode(p, e, depth + 1, false, &sub);
           if (info != nullptr && sub.has_objref) { info->has_objref = true; }
         }
-        if (write && !written) {
-          // No member: only the discriminator.
-          put(0, size);
+        if (write) {
+          const Member* take = nullptr;
+          if (m_copy) {
+            uint64_t d = val(size);
+            for (const auto& m : members) {
+              if (!m.is_default && m.label == d) { take = &m; break; }
+            }
+            if (take == nullptr && default_index >= 0 &&
+                static_cast<uint32_t>(default_index) < n) {
+              take = &members[static_cast<std::size_t>(default_index)];
+            }
+          } else {
+            for (std::size_t i = 0; i < members.size(); ++i) {
+              if (!members[i].is_default || i + 1 == members.size()) {
+                take = &members[i];
+                break;
+              }
+            }
+            // No member: only the discriminator.
+            put(take != nullptr && !take->is_default ? take->label : 0, size);
+          }
+          if (take != nullptr) { typecode(take->tc, e, depth + 1, true, nullptr); }
         }
         break;
       }
@@ -242,15 +329,22 @@ class Generator {
         skip_string(p, e);
         uint32_t n = ulong(p, e);
         for (uint32_t i = 0; i < n; ++i) { skip_string(p, e); }
-        if (write) { put(0, 4); }
+        if (write) { val(4); }
         break;
       }
       case tk_sequence: {
+        const std::size_t content = p;
         Info sub;
         p = typecode(p, e, depth + 1, false, &sub);
         ulong(p, e);  // bound
         if (info != nullptr && sub.has_objref) { info->has_objref = true; }
-        if (write) { put(0, 4); }
+        if (write) {
+          uint64_t count = val(4);
+          if (count > m_len) { throw Error("sequence length exceeds the value"); }
+          for (uint64_t i = 0; i < count; ++i) {
+            typecode(content, e, depth + 1, true, nullptr);
+          }
+        }
         break;
       }
       case tk_array: {
@@ -280,7 +374,7 @@ class Generator {
       }
       case tk_value: case tk_value_box:
         // A null value (value tag 0); its members are not looked at.
-        if (write) { put(0, 4); }
+        if (write) { no_copy("a value type"); put(0, 4); }
         p = end;
         break;
       default:
@@ -305,6 +399,11 @@ class Generator {
   bool m_little;
   std::vector<uint8_t>& m_out;
   std::map<std::size_t, Ctx> m_starts;  // TypeCodes read, for indirections
+  // Copying a value (copy()): where it is read from, in the stream's order.
+  bool m_copy{false};
+  std::size_t m_src{0};
+  Ctx m_vctx{0, m_little};
+  IdChange m_id{IdChange::keep};
 };
 
 }  // namespace
@@ -316,6 +415,26 @@ bool append_default_value(const uint8_t* tc, std::size_t len, bool little,
     if (tc == nullptr || len < 4) { throw Error("TypeCode is too short"); }
     Generator g(tc, len, little, out);
     g.run(info);
+    return true;
+  } catch (const std::exception& e) {
+    error = e.what();
+    return false;
+  }
+}
+
+bool change_exception_id(const uint8_t* any, std::size_t len, bool little,
+                         IdChange id, std::vector<uint8_t>& out, bool& changed,
+                         std::string& error) {
+  changed = false;
+  try {
+    if (any == nullptr || len < 4) { throw Error("any is too short"); }
+    std::vector<uint8_t> scratch;
+    Info info;
+    std::size_t end = Generator(any, len, little, scratch).scan(info);
+    if (info.kind != tk_except || id == IdChange::keep) { return true; }
+    out.assign(any, any + end);
+    Generator(any, len, little, out).copy(end, id);
+    changed = true;
     return true;
   } catch (const std::exception& e) {
     error = e.what();

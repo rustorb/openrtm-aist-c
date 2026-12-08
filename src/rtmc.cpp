@@ -270,13 +270,21 @@ class CdrOutPort : public RTC::OutPortBase {
     addProperty("dataport.marshaling_types", "cdr");
   }
 
-  void init(coil::Properties& prop) override {
+  // Takes "direct" out of the interface types in prop (the properties
+  // OutPortBase::init gets).
+  static void withoutDirect(coil::Properties& prop) {
     without_direct(prop, "provider_types",
                    RTC::OutPortProviderFactory::instance().getIdentifiers());
     without_direct(prop, "consumer_types",
                    RTC::InPortConsumerFactory::instance().getIdentifiers());
+  }
+
+#if defined(RTMC_OUTPORT_INIT_VIRTUAL)
+  void init(coil::Properties& prop) override {
+    withoutDirect(prop);
     RTC::OutPortBase::init(prop);
   }
+#endif
 
   // OutPortBase::write(): there is no C++ value to write.
   bool write() override { return false; }
@@ -344,21 +352,98 @@ bool host_little_endian() {
   return first == 1;
 }
 
-bool any_from_cdr(const uint8_t* data, std::size_t len, bool little,
-                  CORBA::Any& out) {
+bool stream_to_any(const uint8_t* data, std::size_t len, bool little,
+                   CORBA::Any& out) {
   RTC::CORBA_CdrMemoryStream s;
   s.setEndian(little);
   s.writeCdrData(data, static_cast<unsigned long>(len));
   return s.deserializeCDR(out);
 }
 
-bool any_to_cdr(const CORBA::Any& a, bool little, std::vector<uint8_t>& out) {
+bool any_to_stream(const CORBA::Any& a, bool little, std::vector<uint8_t>& out) {
   RTC::CORBA_CdrMemoryStream s;
   s.setEndian(little);
   if (!s.serializeCDR(a)) { return false; }
   out.resize(s.getCdrDataLength());
   if (!out.empty()) {
     s.readCdrData(out.data(), static_cast<unsigned long>(out.size()));
+  }
+  return true;
+}
+
+// Whether the ORB's any CDR starts an exception's value with its repository
+// id, as the value of an exception is marshaled in a reply (omniORB 4.3,
+// rustorb), or leaves it out (omniORB 4.2). librtmc's any CDR always has
+// it. Found by reading an exception with no members and its id, and
+// writing it back.
+bool orb_exception_value_has_id() {
+  static const bool has_id = [] {
+    const std::string id = "IDL:rtmc/Probe:1.0";
+    std::vector<uint8_t> b;
+    auto ulong = [&b](uint32_t v) {
+      while (b.size() % 4 != 0) { b.push_back(0); }
+      for (int i = 0; i < 4; ++i) { b.push_back(static_cast<uint8_t>(v >> (8 * i))); }
+    };
+    auto str = [&](const std::string& v) {
+      ulong(static_cast<uint32_t>(v.size() + 1));
+      b.insert(b.end(), v.begin(), v.end());
+      b.push_back(0);
+    };
+    // The TypeCode's encapsulation (aligned from its own start)...
+    b.push_back(1);  // little endian
+    str(id);
+    str("Probe");
+    ulong(0);  // no members
+    std::vector<uint8_t> encap;
+    encap.swap(b);
+    // ...inside the TypeCode.
+    ulong(rtmc::tc::tk_except);
+    ulong(static_cast<uint32_t>(encap.size()));
+    b.insert(b.end(), encap.begin(), encap.end());
+    const std::size_t tc_len = b.size();
+    str(id);
+    CORBA::Any a;
+    std::vector<uint8_t> back;
+    try {
+      if (!stream_to_any(b.data(), b.size(), true, a) ||
+          !any_to_stream(a, true, back)) {
+        return true;
+      }
+    } catch (...) {
+      return true;
+    }
+    return back.size() != tc_len;
+  }();
+  return has_id;
+}
+
+bool any_from_cdr(const uint8_t* data, std::size_t len, bool little,
+                  CORBA::Any& out) {
+  if (!orb_exception_value_has_id()) {
+    std::vector<uint8_t> fixed;
+    bool changed = false;
+    std::string error;
+    if (!rtmc::tc::change_exception_id(data, len, little, rtmc::tc::IdChange::drop,
+                                       fixed, changed, error)) {
+      return false;
+    }
+    if (changed) { return stream_to_any(fixed.data(), fixed.size(), little, out); }
+  }
+  return stream_to_any(data, len, little, out);
+}
+
+bool any_to_cdr(const CORBA::Any& a, bool little, std::vector<uint8_t>& out) {
+  if (!any_to_stream(a, little, out)) { return false; }
+  if (!orb_exception_value_has_id()) {
+    std::vector<uint8_t> fixed;
+    bool changed = false;
+    std::string error;
+    if (!rtmc::tc::change_exception_id(out.data(), out.size(), little,
+                                       rtmc::tc::IdChange::add, fixed, changed,
+                                       error)) {
+      return false;
+    }
+    if (changed) { out.swap(fixed); }
   }
   return true;
 }
@@ -1048,6 +1133,14 @@ class Component : public RTC::DataFlowComponentBase {
     if constexpr (std::is_base_of<RTC::InPortBase, Port>::value) {
       added = addInPort(name, *port);
     } else {
+#if !defined(RTMC_OUTPORT_INIT_VIRTUAL)
+      // OpenRTM-aist 2.0: OutPortBase::init is not virtual, so the
+      // properties addOutPort gives it (port.outport.<name>, merged with
+      // port.outport.dataport) lose "direct" here first.
+      CdrOutPort::withoutDirect(m_properties.getNode("port.outport.dataport"));
+      CdrOutPort::withoutDirect(
+          m_properties.getNode(std::string("port.outport.") + name));
+#endif
       added = addOutPort(name, *port);
     }
     if (!added) {
@@ -1371,6 +1464,14 @@ rtmc_status rtmc_manager_register_factory(rtmc_manager* m,
     }
     RTMC_REQUIRE(!prof.getProperty("implementation_id").empty(),
                  "profile has no implementation_id");
+    // OpenRTM builds "<category>.<type_name>.config_file" keys from these;
+    // 2.1.0 recurses forever on a key with an empty segment.
+    if (prof.getProperty("type_name").empty()) {
+      prof.setProperty("type_name", prof.getProperty("implementation_id"));
+    }
+    if (prof.getProperty("category").empty()) {
+      prof.setProperty("category", "Generic");
+    }
 
     rtmc_component_vtable copy{};
     std::memcpy(&copy, vt,
