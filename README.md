@@ -42,8 +42,8 @@ Windows (Visual Studio 2022, x64).
 Tested with OpenRTM-aist master (a40758c) on omniORB 4.3 (CI, Ubuntu 24.04) and,
 locally (and in the interop CI), on rustorb (the `-DCORBA=rustorb` build of
 [rustorb/OpenRTM-aist](https://github.com/rustorb/OpenRTM-aist)): the same
-source and the same tests. Pull connectors on rustorb need rustorb after
-0.8.2 (rustorb's classic C++ `Any` took ownership of an inserted `char*`).
+source and the same tests. The rustorb build needs rustorb 0.9.0 or later
+(the classic C++ mapping; pull connectors also need its fix of `Any <<= char*`).
 The tests build a C++ peer from `tests/idl/RtmcTest.idl` with the ORB's IDL
 compiler (`omniidl`, or `rustorb-idl` from `pip install rustorb-idl`).
 
