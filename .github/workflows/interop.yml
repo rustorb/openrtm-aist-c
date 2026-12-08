@@ -20,7 +20,7 @@ env:
   OPENRTM_REF: a40758c0c3aa2c7c859ec98e87899edcf4a584f7
   # rustorb's fork of OpenRTM-aist that builds with -DCORBA=rustorb.
   OPENRTM_RUSTORB_REPO: rustorb/OpenRTM-aist
-  OPENRTM_RUSTORB_REF: 34003be4e19d635221d1797cb845b428be1f5064
+  OPENRTM_RUSTORB_REF: 74cb713709a3da045b7103bdf7503ea92e98d51d
   # rustorb: C++ (classic mapping) for the rustorb build of OpenRTM-aist,
   # Python (OpenRTM-aist-Python and rtshell run on it), and the Ruby and
   # .NET runtimes with Rustorb::Cdr / Rustorb.Cdr: the v0.9.0 release.
